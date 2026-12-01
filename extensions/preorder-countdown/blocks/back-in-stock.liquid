@@ -3,7 +3,7 @@
 
   An app embed: turn it on once under Online Store → Themes → Customize →
   App embeds. On every product page, while the chosen variant is sold out, it
-  shows "Email me when available" under the buy button. Customers get one
+  shows "Email me when available" in place of the Sold Out button. Customers get one
   email when it's back (MonkeyBean → Wishlists sets the minimum stock).
   On pre-order products the countdown block's own sign-up takes over while
   it's showing.
@@ -12,22 +12,25 @@
   {%- capture variants_json -%}
     {%- for v in product.variants -%}"{{ v.id }}":{{ v.available | json }}{%- unless forloop.last -%},{%- endunless -%}{%- endfor -%}
   {%- endcapture -%}
-  <div class="ohbis" data-ohbis hidden style="--ohbis-accent: {{ block.settings.accent }}; --ohbis-text: {{ block.settings.button_text_color }};">
-    <p class="ohbis__title">{{ block.settings.heading | escape }}</p>
-    <form class="ohbis__form" data-ohbis-form novalidate>
+  {%- comment -%} Not a <form>: it sits inside the theme's product form, in place of the Sold Out button {%- endcomment -%}
+  <div class="ohbis" data-ohbis hidden style="--ohbis-accent: {{ block.settings.color_accent }}; --ohbis-on-accent: {{ block.settings.color_button_text }};">
+    <svg class="ohbis__icon" viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3.5 6.5 8.5 6.5 8.5-6.5"/></svg>
+    <p class="ohbis__title">{{ block.settings.title_text | escape }}</p>
+    {%- if block.settings.subtitle_text != blank -%}<p class="ohbis__sub">{{ block.settings.subtitle_text | escape }}</p>{%- endif -%}
+    <div class="ohbis__form" data-ohbis-form>
       <input
         class="ohbis__input"
         type="email"
-        name="email"
-        required
+        data-ohbis-email
         autocomplete="email"
-        placeholder="{{ block.settings.placeholder | escape }}"
+        inputmode="email"
+        placeholder="{{ block.settings.placeholder_text | escape }}"
         aria-label="Email address"
         value="{{ customer.email | escape }}"
       >
-      <input type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" class="ohbis__hp">
-      <button class="ohbis__button" type="submit">{{ block.settings.button | escape }}</button>
-    </form>
+      <input type="text" data-ohbis-hp tabindex="-1" autocomplete="off" aria-hidden="true" class="ohbis__hp">
+      <button class="ohbis__button" type="button" data-ohbis-submit>{{ block.settings.button_label | escape }}</button>
+    </div>
     <p class="ohbis__msg" data-ohbis-msg role="status"></p>
   </div>
   <script type="application/json" data-ohbis-data>
@@ -35,7 +38,8 @@
       "productId": {{ product.id | json }},
       "variant": {{ product.selected_or_first_available_variant.id | json }},
       "variants": { {{ variants_json }} },
-      "thanks": {{ block.settings.thanks | json }},
+      "thanks": {{ block.settings.thanks_text | json }},
+      "replace": {{ block.settings.replace_button | json }},
       "after": {{ block.settings.after_selector | json }}
     }
   </script>
@@ -47,12 +51,15 @@
       var d;
       try { d = JSON.parse(data.textContent); } catch (e) { return; }
       var form = box.querySelector('[data-ohbis-form]');
+      var email = box.querySelector('[data-ohbis-email]');
+      var hp = box.querySelector('[data-ohbis-hp]');
+      var send = box.querySelector('[data-ohbis-submit]');
       var msg = box.querySelector('[data-ohbis-msg]');
       var root = (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || '/';
       var GENERIC = 'Something went wrong. Please try again.';
+      var BUY = 'button[name="add"], [data-add-to-cart], .product-form__submit';
       var store = function (k, v) { try { if (v === undefined) return window.localStorage.getItem(k); window.localStorage.setItem(k, v); } catch (e) { return null; } };
 
-      // Under the product's buy button (or where the theme setting says)
       var productForm = function () {
         var forms = document.querySelectorAll('form[action*="/cart/add"]');
         for (var i = 0; i < forms.length; i++) {
@@ -61,11 +68,22 @@
         }
         return forms[0] || null;
       };
+      var buyButton = function () {
+        var f = productForm();
+        return (f && f.querySelector(BUY)) || null;
+      };
+      // In place of the Sold Out button (or after the product form / a chosen element)
       var place = function () {
+        var btn = d.replace ? buyButton() : null;
+        if (btn) {
+          if (btn.previousElementSibling !== box) btn.insertAdjacentElement('beforebegin', box);
+          return btn;
+        }
         var target = null;
         if (d.after) { try { target = document.querySelector(d.after); } catch (e) {} }
         target = target || productForm();
         if (target && box.previousElementSibling !== target) target.insertAdjacentElement('afterend', box);
+        return null;
       };
       var current = function () {
         var f = productForm();
@@ -81,11 +99,14 @@
       };
       var key = function (v) { return 'ohbis_signed_' + v; };
       var last = null;
+      var hidden = null;
       var render = function () {
         var v = current();
-        var soldOut = d.variants[v] === false;
-        var show = soldOut && !countdownHasIt();
-        if (show) place();
+        var show = d.variants[v] === false && !countdownHasIt();
+        var btn = show ? place() : null;
+        // The Sold Out button steps aside while the form is in its place
+        if (hidden && hidden !== btn) { hidden.classList.remove('ohbis-replaced'); hidden = null; }
+        if (btn) { btn.classList.add('ohbis-replaced'); hidden = btn; }
         box.hidden = !show;
         if (v !== last) {
           last = v;
@@ -94,14 +115,10 @@
           msg.textContent = done ? d.thanks : '';
         }
       };
-      form.addEventListener('submit', function (e) {
-        e.preventDefault();
-        var email = form.querySelector('[name="email"]');
-        var hp = form.querySelector('[name="website"]');
-        var btn = form.querySelector('[type="submit"]');
+      var submit = function () {
         if (!email.value || (email.checkValidity && !email.checkValidity())) { msg.textContent = 'Please enter a valid email address.'; email.focus(); return; }
         var v = current();
-        btn.disabled = true;
+        send.disabled = true;
         msg.textContent = '';
         fetch(root + 'apps/purchase-history/restock', {
           method: 'POST',
@@ -111,10 +128,14 @@
           .then(function (r) { return r.json().catch(function () { return { ok: false }; }); })
           .then(function (r) {
             if (r && r.ok) { store(key(v), '1'); form.hidden = true; msg.textContent = d.thanks; }
-            else { msg.textContent = (r && r.error) || GENERIC; btn.disabled = false; }
+            else { msg.textContent = (r && r.error) || GENERIC; }
+            send.disabled = false;
           })
-          .catch(function () { msg.textContent = GENERIC; btn.disabled = false; });
-      });
+          .catch(function () { msg.textContent = GENERIC; send.disabled = false; });
+      };
+      send.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); submit(); });
+      // Enter in the email box signs up (never submits the product form)
+      email.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); submit(); } });
       document.addEventListener('change', function () { setTimeout(render, 0); });
       document.addEventListener('ohpc:state', render);
       setInterval(render, 500);
@@ -122,17 +143,37 @@
     })();
   </script>
   <style>
-    .ohbis { margin: 14px 0; padding: 14px 16px; border: 1px solid rgba(0,0,0,.12); border-radius: 10px; font: inherit; }
-    .ohbis[hidden], .ohbis__form[hidden] { display: none; }
-    .ohbis__title { margin: 0 0 10px; font-weight: 600; }
-    .ohbis__form { display: flex; gap: 8px; flex-wrap: wrap; }
-    .ohbis__input { flex: 1 1 200px; min-width: 0; padding: 10px 12px; border: 1px solid rgba(0,0,0,.25); border-radius: 6px; font: inherit; }
-    .ohbis__button { padding: 10px 18px; border: 0; border-radius: 6px; background: var(--ohbis-accent); color: var(--ohbis-text); font: inherit; font-weight: 600; cursor: pointer; }
-    .ohbis__button:disabled { opacity: .6; cursor: default; }
-    .ohbis__hp { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
-    .ohbis__msg { margin: 8px 0 0; font-size: .9em; }
-    .ohbis__msg:empty { display: none; }
-    @media (max-width: 480px) { .ohbis__button { flex-basis: 100%; } }
+    .ohbis-replaced { display: none !important; }
+    div.ohbis {
+      margin: 12px 0; padding: 22px 20px 24px; border-radius: 14px; box-sizing: border-box;
+      background: var(--ohbis-accent); color: var(--ohbis-on-accent); text-align: center; font: inherit;
+      box-shadow: 0 6px 18px rgba(0,0,0,.12);
+    }
+    div.ohbis[hidden], div.ohbis .ohbis__form[hidden] { display: none; }
+    div.ohbis .ohbis__icon { display: block; margin: 0 auto 8px; color: var(--ohbis-on-accent); }
+    div.ohbis .ohbis__title { margin: 0 0 10px; font-size: 13px; font-weight: 700; letter-spacing: .25em; text-transform: uppercase; color: var(--ohbis-on-accent); }
+    div.ohbis .ohbis__sub { margin: 0 0 18px; font-size: 14px; line-height: 1.4; color: var(--ohbis-on-accent); }
+    div.ohbis .ohbis__form { display: flex; flex-direction: column; gap: 12px; }
+    div.ohbis .ohbis__input {
+      flex: none; width: 100%; max-width: none; height: auto; min-height: 0; margin: 0; box-sizing: border-box;
+      padding: 14px 20px; border: 0; border-radius: 50px; background: #fff;
+      box-shadow: 0 3px 8px rgba(0,0,0,.12);
+      font: inherit; font-size: 15px; line-height: 1.3; text-align: center; color: #555; outline: none;
+    }
+    div.ohbis .ohbis__input::placeholder { color: var(--ohbis-accent); opacity: 1; }
+    div.ohbis .ohbis__input:focus { box-shadow: 0 3px 8px rgba(0,0,0,.12), 0 0 0 3px rgba(255,255,255,.6); }
+    div.ohbis .ohbis__button {
+      flex: none; width: 100%; margin: 0; padding: 15px 18px; min-height: 48px;
+      border: 0; border-radius: 50px; background: #fff; color: var(--ohbis-accent);
+      box-shadow: 0 3px 8px rgba(0,0,0,.12);
+      font: inherit; font-size: 13px; font-weight: 700; letter-spacing: .3em; text-transform: uppercase; line-height: 1.2; cursor: pointer;
+      transition: opacity .15s;
+    }
+    div.ohbis .ohbis__button:hover { opacity: .9; }
+    div.ohbis .ohbis__button:disabled { opacity: .6; cursor: default; }
+    div.ohbis .ohbis__hp { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
+    div.ohbis .ohbis__msg { margin: 12px 0 0; font-size: 14px; font-weight: 600; color: var(--ohbis-on-accent); }
+    div.ohbis .ohbis__msg:empty { display: none; }
   </style>
 {%- endif -%}
 
@@ -141,13 +182,15 @@
   "name": "Back in stock",
   "target": "body",
   "settings": [
-    { "type": "text", "id": "heading", "label": "Heading", "default": "Sold out. Get an email when it's back." },
-    { "type": "text", "id": "placeholder", "label": "Email box placeholder", "default": "Your email address" },
-    { "type": "text", "id": "button", "label": "Button", "default": "Email me when available" },
-    { "type": "text", "id": "thanks", "label": "After signing up", "default": "You're on the list. We'll email you when it's back." },
-    { "type": "color", "id": "accent", "label": "Button colour", "default": "#1A1A1A" },
-    { "type": "color", "id": "button_text_color", "label": "Button text", "default": "#FFFFFF" },
-    { "type": "text", "id": "after_selector", "label": "Show it after (CSS selector)", "info": "Optional. Leave empty to show it under the buy button." }
+    { "type": "text", "id": "title_text", "label": "Heading", "default": "Sold out" },
+    { "type": "text", "id": "subtitle_text", "label": "Text under the heading", "default": "Leave your email and we'll let you know when it's back." },
+    { "type": "text", "id": "placeholder_text", "label": "Email box placeholder", "default": "Your email address" },
+    { "type": "text", "id": "button_label", "label": "Button", "default": "Notify me" },
+    { "type": "text", "id": "thanks_text", "label": "After signing up", "default": "You're on the list. We'll email you when it's back." },
+    { "type": "color", "id": "color_accent", "label": "Box colour", "default": "#FBACBB" },
+    { "type": "color", "id": "color_button_text", "label": "Heading and text colour", "default": "#FFFFFF" },
+    { "type": "checkbox", "id": "replace_button", "label": "Show it in place of the Sold Out button", "default": true },
+    { "type": "text", "id": "after_selector", "label": "Otherwise, show it after (CSS selector)", "info": "Optional. Used only when it isn't replacing the button; empty puts it under the product form." }
   ]
 }
 {% endschema %}
