@@ -315,6 +315,30 @@ const ORDER_LINES = `#graphql
     order(id: $id) { id currencyCode presentmentCurrencyCode displayFulfillmentStatus cancelledAt lineItems(first: 100) { nodes { id } } }
   }`;
 
+const GIFT_FOS = `#graphql
+  query FreebieShipments($id: ID!) {
+    order(id: $id) {
+      id
+      fulfillmentOrders(first: 20) {
+        nodes {
+          id
+          status
+          createdAt
+          deliveryMethod { methodType }
+          fulfillmentOrdersForMerge(first: 20) { nodes { id } }
+          lineItems(first: 50) { nodes { id remainingQuantity lineItem { id } variant { product { id } } } }
+        }
+      }
+    }
+  }`;
+const FO_MERGE = `#graphql
+  mutation FreebieShipmentMerge($inputs: [FulfillmentOrderMergeInput!]!) {
+    fulfillmentOrderMerge(fulfillmentOrderMergeInputs: $inputs) {
+      fulfillmentOrderMerges { fulfillmentOrder { id } }
+      userErrors { field message }
+    }
+  }`;
+
 const json = (v, fallback) => {
   try {
     return v ? JSON.parse(v) : fallback;
@@ -353,9 +377,67 @@ async function addGiftLine(admin, orderId, f, quantity, { currency = "USD", loca
   }
 }
 
+// Shopify puts a line added by an order edit in a shipment of its own. The
+// gift belongs in the box with the order's in-stock item: the shipment with an
+// item that isn't a pre-order (no future release date, no GT tag), the one
+// with the product that earned it first; on an all-pre-order order, the one
+// with that product. Merges the gift's shipment into it.
+// Returns { moved: true } | { already: true } | { error }.
+export async function placeGift(shop, admin, orderId, lineItemId, productId = null) {
+  try {
+    const fos = ((await gql(admin, GIFT_FOS, { id: orderId }))?.order?.fulfillmentOrders?.nodes ?? []).filter(
+      (fo) => ["OPEN", "ON_HOLD", "SCHEDULED"].includes(fo.status) && (!fo.deliveryMethod?.methodType || fo.deliveryMethod.methodType === "SHIPPING"),
+    );
+    const giftFo = fos.find((fo) => fo.lineItems.nodes.some((l) => l.lineItem?.id === lineItemId && l.remainingQuantity > 0));
+    if (!giftFo) return { error: "the gift's shipment wasn't found (already packed or shipped?)" };
+    // Gift lines on the order: the gift's shipment holds nothing else, or it's already in a box with items
+    const gifts = new Set((await db.freebieGrant.findMany({ where: { shop, orderId, lineItemId: { not: null } }, select: { lineItemId: true } })).map((g) => g.lineItemId));
+    gifts.add(lineItemId);
+    const real = (fo) => fo.lineItems.nodes.filter((l) => l.remainingQuantity > 0 && !gifts.has(l.lineItem?.id));
+    if (real(giftFo).length) return { already: true };
+    const others = fos.filter((fo) => fo.id !== giftFo.id && real(fo).length);
+    if (!others.length) return { already: true };
+    const { loadProductInfo } = await import("./shipping.server");
+    const info = await loadProductInfo(admin, others.flatMap((fo) => real(fo).map((l) => l.variant?.product?.id)).filter(Boolean));
+    const today = dayInStore(new Date());
+    const inStockLine = (l) => {
+      const p = l.variant?.product?.id;
+      if (!p) return true; // custom items ship now
+      const i = info[p] ?? {};
+      return !(i.release && i.release > today) && !i.gtTag;
+    };
+    const has = (fo) => productId && real(fo).some((l) => l.variant?.product?.id === productId);
+    const byAge = (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id);
+    const inStock = others.filter((fo) => real(fo).some(inStockLine)).sort(byAge);
+    const target = inStock.find(has) ?? inStock[0] ?? others.filter(has).sort(byAge)[0] ?? [...others].sort(byAge)[0];
+    // Don't reshuffle a box that's already in a batch or packed
+    const box = await db.shipment.findFirst({ where: { shop, fulfillmentOrderId: target.id } });
+    if (box && !["waiting", "ready"].includes(box.state)) return { error: "its in-stock box is already batched or packed" };
+    if (!giftFo.fulfillmentOrdersForMerge?.nodes?.some((n) => n.id === target.id)) {
+      return { error: "Shopify won't combine the gift's shipment with the in-stock one" };
+    }
+    const r = (await gql(admin, FO_MERGE, { inputs: [{ mergeIntents: [{ fulfillmentOrderId: target.id }, { fulfillmentOrderId: giftFo.id }] }] }))?.fulfillmentOrderMerge;
+    if (r?.userErrors?.length) return { error: r.userErrors[0].message };
+    if (!r?.fulfillmentOrderMerges?.length) return { error: "Shopify didn't combine the shipments" };
+    // The shipping hub picks up the combined shipment
+    const { orderChanged } = await import("./shipping.server");
+    orderChanged(shop, orderId);
+    return { moved: true };
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
+}
+
 // The gift for one order: on the order as a $0 line where Shopify allows it,
 // from the freebie's count or a store product's stock. Returns how many were
 // given (0: none left, or already given).
+// The new gift line into the in-stock shipment (logged if Shopify won't)
+async function settle(admin, grant, lineItemId) {
+  if (!lineItemId) return;
+  const p = await placeGift(grant.shop, admin, grant.orderId, lineItemId, grant.productId);
+  if (p.error) console.error(`[freebies] ${grant.orderName}: gift left in its own shipment (${p.error})`);
+}
+
 async function give(admin, f, n, grant, order = {}) {
   if (f.inventoryItemId) {
     if (!f.active || !admin) return 0;
@@ -378,6 +460,7 @@ async function give(admin, f, n, grant, order = {}) {
     const r = await addGiftLine(admin, grant.orderId, f, want, { ...order, locationId: at.locationId });
     if (!r.error) {
       await db.freebieGrant.update({ where: { id: row.id }, data: { lineItemId: r.lineItemId } });
+      await settle(admin, grant, r.lineItemId);
       const fresh = await db.freebie.findUnique({ where: { id: f.id } });
       await db.freebie.update({ where: { id: f.id }, data: { stock: Math.max(0, total - want), given: (fresh?.given ?? 0) + want } });
       return want;
@@ -399,8 +482,10 @@ async function give(admin, f, n, grant, order = {}) {
   }
   if (admin) {
     const r = await addGiftLine(admin, grant.orderId, f, got, order);
-    if (!r.error) await db.freebieGrant.update({ where: { id: row.id }, data: { lineItemId: r.lineItemId } });
-    else console.error(`[freebies] ${f.title} for ${grant.orderName}: not added to the order (${r.error}); packed as an extra instead`);
+    if (!r.error) {
+      await db.freebieGrant.update({ where: { id: row.id }, data: { lineItemId: r.lineItemId } });
+      await settle(admin, grant, r.lineItemId);
+    } else console.error(`[freebies] ${f.title} for ${grant.orderName}: not added to the order (${r.error}); packed as an extra instead`);
   }
   return got;
 }
@@ -412,6 +497,17 @@ export async function addEarlierGiftsToOrders(shop, admin, { orderId = null } = 
   const grants = await db.freebieGrant.findMany({ where: { shop, returnedAt: null, lineItemId: null, ...(orderId ? { orderId } : {}) }, orderBy: { id: "asc" } });
   const done = [];
   const skipped = [];
+  const moved = [];
+  // Gifts already on orders but in a shipment of their own: into the in-stock box
+  const onOrders = await db.freebieGrant.findMany({
+    where: { shop, returnedAt: null, lineItemId: { not: null }, ...(orderId ? { orderId } : { createdAt: { gte: new Date(Date.now() - 60 * 86400000) } }) },
+    orderBy: { id: "asc" },
+  });
+  for (const g of onOrders) {
+    const p = await placeGift(shop, admin, g.orderId, g.lineItemId, g.productId);
+    if (p.moved) moved.push({ orderName: g.orderName });
+    else if (p.error && orderId) skipped.push({ orderName: g.orderName, title: "gift's shipment", why: p.error });
+  }
   for (const g of grants) {
     const f = await db.freebie.findUnique({ where: { id: g.freebieId } });
     if (!f) continue;
@@ -439,8 +535,10 @@ export async function addEarlierGiftsToOrders(shop, admin, { orderId = null } = 
     await db.freebieGrant.update({ where: { id: g.id }, data: { lineItemId: r.lineItemId, locationId: null } });
     await refreshFreebieLines(shop, g.orderId).catch(() => {});
     done.push({ orderName: g.orderName, title: f.title });
+    const p = await placeGift(shop, admin, g.orderId, r.lineItemId, g.productId);
+    if (p.moved) moved.push({ orderName: g.orderName });
   }
-  return { done, skipped };
+  return { done, skipped, moved };
 }
 
 // Order lines that are gifts: flagged for the slip and packing; a custom gift

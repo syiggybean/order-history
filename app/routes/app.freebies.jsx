@@ -329,20 +329,20 @@ function EarlierGifts() {
   if (!open)
     return (
       <button type="button" style={{ ...linkBtn, fontSize: "13px" }} onClick={() => setOpen(true)}>
-        Add earlier gifts to their orders…
+        Fix gifts on earlier orders…
       </button>
     );
   const d = f.data?.intent === "giftLines" ? f.data : null;
   return (
     <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: "6px", fontSize: "13px", border: "1px solid #e3e3e3", borderRadius: "10px", padding: "10px 12px", background: "#fafafa" }}>
       <span>
-        Free gifts now go on the Shopify order as a $0 line. This adds gifts given before that to their orders, where the box hasn't been packed yet. Customers aren't
-        emailed.
+        Free gifts go on the Shopify order as a $0 line, in the shipment with the in-stock item. This adds gifts given before that to their orders, and moves gifts
+        that ended up in a shipment of their own into the in-stock one, where the box hasn't been batched or packed yet. Customers aren't emailed.
       </span>
       <span style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
         <input value={order} onChange={(e) => setOrder(e.target.value)} placeholder="Order # (empty: all)" aria-label="Order number" style={{ ...input, width: "170px" }} />
         <s-button onClick={() => f.submit({ intent: "giftLines", orderName: order }, { method: "post" })} {...(f.state !== "idle" ? { loading: true } : {})}>
-          {order.trim() ? `Add to #${order.trim().replace(/^#/, "")}` : "Add to all"}
+          {order.trim() ? `Fix #${order.trim().replace(/^#/, "")}` : "Fix all"}
         </s-button>
         <button type="button" style={{ ...linkBtn, fontSize: "13px" }} onClick={() => setOpen(false)}>
           Close
@@ -351,7 +351,9 @@ function EarlierGifts() {
       {d?.error && <span style={{ color: "#b42318" }}>{d.error}</span>}
       {d?.ok && (
         <span>
-          {d.done.length ? `Added: ${d.done.map((x) => `${x.orderName} (${x.title})`).join(", ")}.` : "Nothing to add."}
+          {d.done.length ? `Added: ${d.done.map((x) => `${x.orderName} (${x.title})`).join(", ")}. ` : ""}
+          {d.moved?.length ? `Moved into the in-stock shipment: ${[...new Set(d.moved.map((x) => x.orderName))].join(", ")}. ` : ""}
+          {!d.done.length && !d.moved?.length ? "Nothing to fix." : ""}
           {d.skipped.length ? ` Not added: ${d.skipped.map((x) => `${x.orderName} (${x.why})`).join("; ")}.` : ""}
         </span>
       )}
