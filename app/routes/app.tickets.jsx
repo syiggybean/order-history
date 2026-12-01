@@ -32,6 +32,7 @@ import {
   setStatus,
   setupProblem,
   updateTicket,
+  statusEmailsOn,
   sync,
 } from "../helpdesk.server";
 import { ATTACH_MAX_BYTES, ATTACH_MAX_FILES, attachmentProblem, fileSize, STATUS_LABELS, VARIABLES, renderTemplate, sampleValues, unknownVariables } from "../tickets";
@@ -54,12 +55,13 @@ export const loader = async ({ request }) => {
   const s = await getSync(shop);
   // Check the mailbox now if it's been a little while (the minute timer does the rest)
   if (s?.enabledAt && !s.pausedAt && (!s.lastSyncAt || Date.now() - s.lastSyncAt.getTime() > 20_000)) sync(shop).catch(() => {});
-  const [list, ticket, people, signature, templates] = await Promise.all([
+  const [list, ticket, people, signature, templates, statusEmails] = await Promise.all([
     listTickets(shop, { status, who, q, userId: user?.id }),
     id ? getTicket(shop, id) : null,
     assignees(shop),
     getSignature(shop, user?.id),
     view === "templates" ? getTemplates(shop) : null,
+    statusEmailsOn(shop),
   ]);
   return {
     mailbox: s?.mailbox ?? mailbox(),
@@ -75,6 +77,7 @@ export const loader = async ({ request }) => {
     setupProblem: setupProblem(),
     filters: { status, who, q, id, view },
     templates,
+    statusEmails,
     ...list,
     ticket,
     people,
@@ -143,8 +146,14 @@ export const action = async ({ request }) => {
       return { intent, ok: true };
     }
     if (intent === "note") return (await addNote(shop, id, form.get("text"), user), { intent, ok: true });
-    if (intent === "update") return (await updateTicket(shop, id, { status: String(form.get("status") ?? ""), staffId: Number(form.get("staffId")) || null }), { intent, ok: true });
-    if (intent === "status") return (await setStatus(shop, id, String(form.get("status") ?? "")), { intent, ok: true });
+    if (intent === "update") {
+      const r = await updateTicket(shop, id, { status: String(form.get("status") ?? ""), staffId: Number(form.get("staffId")) || null }, user, { notify: form.get("notify") !== "0" });
+      return { intent, ok: true, emailed: r.emailed, why: r.why ?? null };
+    }
+    if (intent === "status") {
+      const r = await setStatus(shop, id, String(form.get("status") ?? ""), user, { notify: form.get("notify") !== "0" });
+      return { intent, ok: true, emailed: r.emailed, why: r.why ?? null };
+    }
     if (intent === "assign") return (await assign(shop, id, Number(form.get("staffId")) || null), { intent, ok: true });
     if (intent === "assignMe") return (await assign(shop, id, user?.id), { intent, ok: true });
     return { intent, error: "Unknown action." };
@@ -418,13 +427,18 @@ function TicketView({ ticket, data }) {
   const act = useFetcher();
   const busy = act.state !== "idle";
   const error = act.data?.error;
-  // Status and assignee are edited here and only saved with Save (status
-  // changes will notify customers in a later update)
+  // Status and assignee are edited here and only saved with Save. A status
+  // change emails the customer when that status's email is switched on.
   const saved = { status: ticket.status, assigneeId: ticket.assigneeId ?? "" };
   const [draft, setDraft] = useState(saved);
+  const [notify, setNotify] = useState(true);
   useEffect(() => setDraft({ status: ticket.status, assigneeId: ticket.assigneeId ?? "" }), [ticket.status, ticket.assigneeId]);
+  useEffect(() => setNotify(true), [ticket.id, draft.status]);
   const dirty = draft.status !== saved.status || String(draft.assigneeId) !== String(saved.assigneeId);
-  const save = () => act.submit({ intent: "update", id: String(ticket.id), status: draft.status, staffId: String(draft.assigneeId ?? "") }, { method: "post" });
+  const willEmail = draft.status !== saved.status && Boolean(data.statusEmails?.[draft.status]) && Boolean(ticket.customerEmail);
+  const save = () =>
+    act.submit({ intent: "update", id: String(ticket.id), status: draft.status, staffId: String(draft.assigneeId ?? ""), notify: willEmail && notify ? "1" : "0" }, { method: "post" });
+  const done = act.state === "idle" && act.data?.intent === "update" && act.data.ok ? act.data : null;
   const discard = () => setDraft(saved);
 
   return (
@@ -474,9 +488,20 @@ function TicketView({ ticket, data }) {
               </button>
             )}
           </div>
+          {done && !dirty && (done.emailed || done.why) && (
+            <div style={{ fontSize: "13px", color: done.emailed ? "#1a5e20" : "#8e1f0b" }}>
+              {done.emailed ? "Saved. The customer was emailed about the new status." : `Saved, but the status email wasn't sent: ${done.why}.`}
+            </div>
+          )}
           {data.canReply && (dirty || busy) && (
             <div style={{ display: "flex", gap: "8px", alignItems: "center", background: "#fff8e6", border: "1px solid #ecd58f", borderRadius: "8px", padding: "6px 10px", fontSize: "13px" }}>
               <span style={{ flex: 1 }}>Unsaved changes to this ticket.</span>
+              {willEmail && (
+                <label style={{ display: "flex", gap: "4px", alignItems: "center" }}>
+                  <input type="checkbox" checked={notify} disabled={busy} onChange={(e) => setNotify(e.target.checked)} />
+                  Email {ticket.customerName?.split(/\s+/)[0] || "the customer"} that it&apos;s {STATUS_LABELS[draft.status].toLowerCase()}
+                </label>
+              )}
               <button type="button" style={btn} disabled={busy} onClick={discard}>
                 Discard
               </button>
@@ -532,7 +557,7 @@ function Message({ m, data }) {
   const who = note
     ? `${m.staffName ?? "Staff"} · internal note`
     : auto
-      ? "Automatic reply"
+      ? "Automatic email"
       : ours
         ? `${m.staffName ?? m.fromName ?? "Yiggybean"} (reply)`
         : m.fromName
@@ -1127,14 +1152,18 @@ function TemplateEditor({ tpl, data }) {
         <div style={{ display: "grid", gap: "2px" }}>
           <strong style={{ fontSize: "15px" }}>{tpl.name}</strong>
           <span style={muted}>{tpl.description}</span>
-          {!tpl.live && <span style={{ ...small, color: "#7a4f01" }}>Not sent yet: status-change emails are switched on in a later update. You can write it now.</span>}
+          {!tpl.live && <span style={{ ...small, color: "#7a4f01" }}>Not sent yet. You can write it now.</span>}
           {tpl.updatedBy && <span style={small}>Last edited by {tpl.updatedBy} {fmt(tpl.updatedAt)}</span>}
         </div>
         {tpl.live && (
           <label style={{ display: "flex", gap: "6px", alignItems: "center", fontSize: "13px" }}>
             <input type="checkbox" checked={enabled} disabled={!canEdit} onChange={(e) => setEnabled(e.target.checked)} />
             Send this automatically
-            <span style={small}>(one per new ticket; never to mailing lists, no-reply addresses or other auto-replies)</span>
+            <span style={small}>
+              {tpl.key.startsWith("status.")
+                ? "(when staff change a ticket to this status; they can untick it for one ticket. Never when a reply sets the status or the customer's email reopens it)"
+                : "(one per new ticket; never to mailing lists, no-reply addresses or other auto-replies)"}
+            </span>
           </label>
         )}
         <label style={{ display: "grid", gap: "4px", fontSize: "13px" }}>

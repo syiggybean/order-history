@@ -8,8 +8,9 @@ export const STATUS_LABELS = { open: "Open", waiting: "Waiting on customer", clo
 // Templates
 // ---------------------------------------------------------------------------
 
-// live: sent today. Others can be designed now and are sent once status-change
-// emails are switched on in a later update.
+// Each is sent only while it's switched on. Status emails go when staff change
+// a ticket's status (not when a reply sets it, and not when the customer's own
+// email reopens it).
 export const TEMPLATES = [
   {
     key: "autoReply",
@@ -27,18 +28,26 @@ export const TEMPLATES = [
   {
     key: "status.closed",
     name: "Status changed: Closed",
-    description: "When a ticket is closed.",
-    live: false,
+    description: "When staff close a ticket.",
+    live: true,
     subject: "Re: {{ticket.subject}}",
     html: "<p>Hi {{customer.first_name | default: \"there\"}},</p><p>We've closed ticket #{{ticket.number}}. If there's anything else, just reply and it will reopen.</p><p>{{shop.name}}</p>",
   },
   {
     key: "status.open",
     name: "Status changed: Open",
-    description: "When a ticket is reopened by staff.",
-    live: false,
+    description: "When staff reopen a ticket.",
+    live: true,
     subject: "Re: {{ticket.subject}}",
     html: "<p>Hi {{customer.first_name | default: \"there\"}},</p><p>We've reopened ticket #{{ticket.number}} and we're looking into it.</p><p>{{agent.name}}<br>{{shop.name}}</p>",
+  },
+  {
+    key: "status.waiting",
+    name: "Status changed: Waiting on customer",
+    description: "When staff set a ticket to Waiting on customer without replying.",
+    live: true,
+    subject: "Re: {{ticket.subject}}",
+    html: "<p>Hi {{customer.first_name | default: \"there\"}},</p><p>We're waiting to hear back from you about ticket #{{ticket.number}}. Just reply to this email when you're ready and we'll pick it up.</p><p>{{agent.name}}<br>{{shop.name}}</p>",
   },
 ];
 export const templateDef = (key) => TEMPLATES.find((t) => t.key === key) ?? null;

@@ -485,10 +485,12 @@ async function ticketOr404(shop, id) {
   return t;
 }
 
-export async function setStatus(shop, id, status) {
+export async function setStatus(shop, id, status, user = null, { notify = true } = {}) {
   if (!STATUSES.includes(status)) throw new HelpdeskError("Unknown status.");
-  await ticketOr404(shop, id);
+  const t = await ticketOr404(shop, id);
   await db.ticket.update({ where: { id: Number(id) }, data: { status, closedAt: status === "closed" ? new Date() : null } });
+  if (notify && status !== t.status) return statusEmail(shop, { ...t, status }, user);
+  return { emailed: false };
 }
 
 export async function assign(shop, id, staffId) {
@@ -500,7 +502,7 @@ export async function assign(shop, id, staffId) {
 }
 
 // Status and assignee together, from the ticket's Save button. Returns what changed.
-export async function updateTicket(shop, id, { status, staffId }) {
+export async function updateTicket(shop, id, { status, staffId }, user = null, { notify = true } = {}) {
   const t = await ticketOr404(shop, id);
   if (!STATUSES.includes(status)) throw new HelpdeskError("Unknown status.");
   const data = {};
@@ -515,7 +517,8 @@ export async function updateTicket(shop, id, { status, staffId }) {
     }
   }
   if (Object.keys(data).length) await db.ticket.update({ where: { id: t.id }, data });
-  return { statusChanged: "status" in data, from: t.status, to: status, assigneeChanged: "assigneeId" in data };
+  const mail = "status" in data && notify ? await statusEmail(shop, { ...t, status }, user) : { emailed: false };
+  return { statusChanged: "status" in data, from: t.status, to: status, assigneeChanged: "assigneeId" in data, ...mail };
 }
 
 export async function addNote(shop, id, text, user) {
@@ -694,6 +697,36 @@ async function autoReply(shop, m) {
   const { subject, html } = renderFor(tpl, t);
   await sendInThread(shop, t, { html, subject, kind: "auto", auto: true });
   return true;
+}
+
+// Addresses that never get a status email: the help mailbox, no-reply robots
+const ROBOT = /^(no-?reply|do-?not-?reply|mailer-daemon|postmaster|notifications?|bounces?)[@+._-]/i;
+
+// The status email for a ticket staff just moved (its template switched on).
+// Never fails the status change: { emailed, why? }
+async function statusEmail(shop, t, user) {
+  try {
+    const tpl = await template(shop, `status.${t.status}`);
+    if (!tpl?.enabled) return { emailed: false };
+    const to = String(t.customerEmail ?? "").toLowerCase();
+    if (!to || to === mailbox() || ROBOT.test(to) || /@shopify\.com$/i.test(to)) return { emailed: false, why: "no customer address to email" };
+    const s = await getSync(shop);
+    if (!s?.enabledAt) return { emailed: false, why: "the mailbox isn't connected" };
+    const { subject, html } = renderFor(tpl, t, { agentName: user?.name ?? null });
+    await sendInThread(shop, t, { html, subject, kind: "auto", user, auto: true });
+    // Sending it isn't a reply the customer needs to answer
+    await db.ticket.update({ where: { id: t.id }, data: { lastMessageAt: new Date() } });
+    return { emailed: true };
+  } catch (e) {
+    console.error(`[helpdesk] status email for ticket #${t.number}:`, e?.message ?? e);
+    return { emailed: false, why: e?.message ?? String(e) };
+  }
+}
+
+// Which status emails are switched on: { open, waiting, closed }
+export async function statusEmailsOn(shop) {
+  const rows = await db.ticketTemplate.findMany({ where: { shop, key: { startsWith: "status." }, enabled: true }, select: { key: true } });
+  return Object.fromEntries(STATUSES.map((st) => [st, rows.some((r) => r.key === `status.${st}`)]));
 }
 
 // "Send a test to me": the template with the sample customer, to the staff member
