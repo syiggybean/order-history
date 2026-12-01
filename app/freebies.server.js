@@ -24,6 +24,12 @@ import { dayInStore, errorMessage, gql } from "./preorders.server";
 // they stack with each other and with product freebies. It goes in the box with
 // the in-stock item.
 //
+// Each gift goes on the Shopify order as a $0 line (a store product at 100%
+// off, or a $0 custom item "Free gift: …"), without emailing the customer, so
+// it shows on the order everywhere and ships like any item. If Shopify won't
+// edit the order (another currency, say), it's packed as an extra line in the
+// box instead.
+//
 // The gift itself is either the freebie's own count ("left to give away"), or a
 // product from the store (one variant): then each gift takes one from that
 // variant's available Shopify stock (the main location, or wherever there is
@@ -271,21 +277,194 @@ async function giveFromShopify(admin, f, n, grant) {
   return want;
 }
 
-// The gift for one order: from the freebie's count or from Shopify stock.
-// Returns how many were given (0: none left, or already given).
-async function give(admin, f, n, grant) {
-  if (f.inventoryItemId) return giveFromShopify(admin, f, n, grant);
+// ---------------------------------------------------------------------------
+// The gift as a $0 line on the Shopify order
+// ---------------------------------------------------------------------------
+
+const EDIT_BEGIN = `#graphql
+  mutation FreebieEditBegin($id: ID!) {
+    orderEditBegin(id: $id) { calculatedOrder { id } userErrors { field message } }
+  }`;
+const EDIT_VARIANT = `#graphql
+  mutation FreebieEditVariant($id: ID!, $variantId: ID!, $quantity: Int!, $locationId: ID) {
+    orderEditAddVariant(id: $id, variantId: $variantId, quantity: $quantity, allowDuplicates: true, locationId: $locationId) {
+      calculatedLineItem { id }
+      userErrors { field message }
+    }
+  }`;
+const EDIT_DISCOUNT = `#graphql
+  mutation FreebieEditDiscount($id: ID!, $lineItemId: ID!, $discount: OrderEditAppliedDiscountInput!) {
+    orderEditAddLineItemDiscount(id: $id, lineItemId: $lineItemId, discount: $discount) { userErrors { field message } }
+  }`;
+const EDIT_CUSTOM = `#graphql
+  mutation FreebieEditCustom($id: ID!, $title: String!, $quantity: Int!, $price: MoneyInput!) {
+    orderEditAddCustomItem(id: $id, title: $title, quantity: $quantity, price: $price, requiresShipping: true, taxable: false) {
+      calculatedLineItem { id }
+      userErrors { field message }
+    }
+  }`;
+const EDIT_COMMIT = `#graphql
+  mutation FreebieEditCommit($id: ID!, $staffNote: String) {
+    orderEditCommit(id: $id, notifyCustomer: false, staffNote: $staffNote) {
+      order { id lineItems(first: 100) { nodes { id title variant { id } } } }
+      userErrors { field message }
+    }
+  }`;
+const ORDER_LINES = `#graphql
+  query FreebieOrderLines($id: ID!) {
+    order(id: $id) { id currencyCode presentmentCurrencyCode displayFulfillmentStatus cancelledAt lineItems(first: 100) { nodes { id } } }
+  }`;
+
+const json = (v, fallback) => {
+  try {
+    return v ? JSON.parse(v) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+export const giftLineTitle = (f) => `Free gift: ${f.title}`;
+
+// Adds the gift to the order. Returns { lineItemId } or { error }.
+async function addGiftLine(admin, orderId, f, quantity, { currency = "USD", locationId = null, known = new Set() } = {}) {
+  try {
+    const begin = (await gql(admin, EDIT_BEGIN, { id: orderId }))?.orderEditBegin;
+    const editId = begin?.calculatedOrder?.id;
+    if (!editId) return { error: begin?.userErrors?.[0]?.message ?? "Shopify wouldn't edit the order." };
+    if (f.variantId) {
+      const add = (await gql(admin, EDIT_VARIANT, { id: editId, variantId: f.variantId, quantity, locationId }))?.orderEditAddVariant;
+      const line = add?.calculatedLineItem?.id;
+      if (!line) return { error: add?.userErrors?.[0]?.message ?? "Shopify didn't add the item." };
+      const off = (await gql(admin, EDIT_DISCOUNT, { id: editId, lineItemId: line, discount: { percentValue: 100, description: "Free gift" } }))?.orderEditAddLineItemDiscount;
+      if (off?.userErrors?.length) return { error: off.userErrors[0].message };
+    } else {
+      const add = (await gql(admin, EDIT_CUSTOM, { id: editId, title: giftLineTitle(f), quantity, price: { amount: "0.00", currencyCode: currency } }))?.orderEditAddCustomItem;
+      if (!add?.calculatedLineItem?.id) return { error: add?.userErrors?.[0]?.message ?? "Shopify didn't add the item." };
+    }
+    const done = (await gql(admin, EDIT_COMMIT, { id: editId, staffNote: `MonkeyBean: free gift (${f.title})` }))?.orderEditCommit;
+    if (done?.userErrors?.length || !done?.order) return { error: done?.userErrors?.[0]?.message ?? "Shopify didn't save the edit." };
+    // The new line: not one the order had, and the gift's item
+    const fresh = (done.order.lineItems?.nodes ?? []).filter((l) => !known.has(l.id));
+    const hit = fresh.find((l) => (f.variantId ? l.variant?.id === f.variantId : l.title === giftLineTitle(f))) ?? fresh[0];
+    if (hit) known.add(hit.id);
+    return { lineItemId: hit?.id ?? null };
+  } catch (e) {
+    return { error: errorMessage(e) };
+  }
+}
+
+// The gift for one order: on the order as a $0 line where Shopify allows it,
+// from the freebie's count or a store product's stock. Returns how many were
+// given (0: none left, or already given).
+async function give(admin, f, n, grant, order = {}) {
+  if (f.inventoryItemId) {
+    if (!f.active || !admin) return 0;
+    // On the order, Shopify takes the stock itself
+    const { levels, primary, total } = await readLevels(admin, f.inventoryItemId);
+    const main = levels.find((l) => l.locationId === primary && l.available > 0);
+    const at = main ?? [...levels].sort((a, b) => b.available - a.available).find((l) => l.available > 0);
+    const want = at ? Math.min(n, at.available) : 0;
+    if (!want) {
+      if (f.stock !== Math.max(0, total)) await db.freebie.update({ where: { id: f.id }, data: { stock: Math.max(0, total) } });
+      return 0;
+    }
+    let row;
+    try {
+      row = await db.freebieGrant.create({ data: { ...grant, quantity: want } });
+    } catch (e) {
+      if (/unique/i.test(errorMessage(e))) return 0;
+      throw e;
+    }
+    const r = await addGiftLine(admin, grant.orderId, f, want, { ...order, locationId: at.locationId });
+    if (!r.error) {
+      await db.freebieGrant.update({ where: { id: row.id }, data: { lineItemId: r.lineItemId } });
+      const fresh = await db.freebie.findUnique({ where: { id: f.id } });
+      await db.freebie.update({ where: { id: f.id }, data: { stock: Math.max(0, total - want), given: (fresh?.given ?? 0) + want } });
+      return want;
+    }
+    console.error(`[freebies] ${f.title} for ${grant.orderName}: not added to the order (${r.error}); packed as an extra instead`);
+    await db.freebieGrant.delete({ where: { id: row.id } });
+    return giveFromShopify(admin, f, n, grant);
+  }
   const got = await takeStock(f.id, n);
   if (!got) return 0;
+  let row;
   try {
-    await db.freebieGrant.create({ data: { ...grant, quantity: got } });
-    return got;
+    row = await db.freebieGrant.create({ data: { ...grant, quantity: got } });
   } catch (e) {
     // Another delivery of the same webhook got there first: put the units back
     await giveBack(f.id, got);
     if (!/unique/i.test(errorMessage(e))) throw e;
     return 0;
   }
+  if (admin) {
+    const r = await addGiftLine(admin, grant.orderId, f, got, order);
+    if (!r.error) await db.freebieGrant.update({ where: { id: row.id }, data: { lineItemId: r.lineItemId } });
+    else console.error(`[freebies] ${f.title} for ${grant.orderName}: not added to the order (${r.error}); packed as an extra instead`);
+  }
+  return got;
+}
+
+// Gifts given before they went on orders: add them to their Shopify orders
+// where the box hasn't been packed yet. A store product's stock was taken by
+// MonkeyBean then; the order line takes it now, so that's put back.
+export async function addEarlierGiftsToOrders(shop, admin, { orderId = null } = {}) {
+  const grants = await db.freebieGrant.findMany({ where: { shop, returnedAt: null, lineItemId: null, ...(orderId ? { orderId } : {}) }, orderBy: { id: "asc" } });
+  const done = [];
+  const skipped = [];
+  for (const g of grants) {
+    const f = await db.freebie.findUnique({ where: { id: g.freebieId } });
+    if (!f) continue;
+    const boxes = await db.shipment.findMany({ where: { shop, orderId: g.orderId } });
+    const box = boxes.find((s) => json(s.freebieLines, []).some((l) => l.variantId === `freebie:${f.id}`));
+    if (!boxes.length || (box && !["waiting", "ready", "batched"].includes(box.state)) || (!box && !boxes.some((s) => ["waiting", "ready", "batched"].includes(s.state)))) {
+      skipped.push({ orderName: g.orderName, title: f.title, why: "already packed or shipped" });
+      continue;
+    }
+    const o = (await gql(admin, ORDER_LINES, { id: g.orderId }))?.order;
+    if (!o || o.cancelledAt) {
+      skipped.push({ orderName: g.orderName, title: f.title, why: "order cancelled" });
+      continue;
+    }
+    const r = await addGiftLine(admin, g.orderId, f, g.quantity, { currency: o.currencyCode, locationId: g.locationId, known: new Set((o.lineItems?.nodes ?? []).map((l) => l.id)) });
+    if (r.error) {
+      skipped.push({ orderName: g.orderName, title: f.title, why: r.error });
+      continue;
+    }
+    if (g.locationId && f.inventoryItemId) {
+      // Taken twice now (by MonkeyBean, then the order line): put MonkeyBean's back
+      const back = await adjustAvailable(admin, { inventoryItemId: f.inventoryItemId, locationId: g.locationId, delta: g.quantity, reason: "correction", grantId: g.id, key: `freebie-online-${g.id}` });
+      if (!back.ok) console.error(`[freebies] ${g.orderName}: stock not put back after adding the line: ${back.error}`);
+    }
+    await db.freebieGrant.update({ where: { id: g.id }, data: { lineItemId: r.lineItemId, locationId: null } });
+    await refreshFreebieLines(shop, g.orderId).catch(() => {});
+    done.push({ orderName: g.orderName, title: f.title });
+  }
+  return { done, skipped };
+}
+
+// Order lines that are gifts: flagged for the slip and packing; a custom gift
+// line gets the freebie's SKU / barcode so it scans
+export async function markGiftLines(shop, orderId, linesJson) {
+  const lines = json(linesJson, []);
+  if (!lines.length) return linesJson;
+  const grants = await db.freebieGrant.findMany({ where: { shop, orderId, lineItemId: { not: null } } });
+  if (!grants.length) return linesJson;
+  const freebies = await db.freebie.findMany({ where: { id: { in: [...new Set(grants.map((g) => g.freebieId))] } } });
+  let changed = false;
+  for (const l of lines) {
+    const g = grants.find((x) => x.lineItemId && x.lineItemId === l.lineItemId);
+    if (!g) continue;
+    const f = freebies.find((x) => x.id === g.freebieId);
+    l.freebie = true;
+    if (!l.variantId && f) {
+      l.sku = l.sku ?? f.sku ?? null;
+      l.barcode = l.barcode ?? f.barcode ?? null;
+      l.imageUrl = l.imageUrl ?? imageUrlOf(f);
+    }
+    changed = true;
+  }
+  return changed ? JSON.stringify(lines) : linesJson;
 }
 
 // A store product's stock moved (inventory webhook): keep its freebies' count,
@@ -485,6 +664,11 @@ export async function grantFreebies(shop, admin, payload) {
   if (!productIds.length) return [];
   const links = await db.freebieProduct.findMany({ where: { shop, productId: { in: productIds } } });
   const already = await db.freebieGrant.findMany({ where: { shop, orderId } });
+  // For adding gifts to the order: its currency and the lines it has
+  const orderCtx = {
+    currency: payload.currency ?? "USD",
+    known: new Set((payload.line_items ?? []).map((l) => l.admin_graphql_api_id ?? (l.id ? `gid://shopify/LineItem/${l.id}` : null)).filter(Boolean)),
+  };
   const given = [];
   const emptied = new Set();
   for (const l of links) {
@@ -492,14 +676,14 @@ export async function grantFreebies(shop, admin, payload) {
     const f = await db.freebie.findUnique({ where: { id: l.freebieId } });
     if (!f || !f.active) continue;
     const grant = { shop, freebieId: l.freebieId, orderId, orderName: payload.name ?? null, customerId: payload.customer?.admin_graphql_api_id ?? null, productId: l.productId };
-    const n = await give(admin, f, bought[l.productId], grant);
+    const n = await give(admin, f, bought[l.productId], grant, orderCtx);
     if (n) given.push({ freebieId: l.freebieId, productId: l.productId, quantity: n });
     const after = await db.freebie.findUnique({ where: { id: l.freebieId } });
     if (after && after.stock <= 0) emptied.add(after.id);
   }
   // Ran out: off the product pages
   for (const id of emptied) await syncOffersFor(shop, admin, { freebieId: id }).catch((e) => console.error(`[freebies] offers ${id}:`, errorMessage(e)));
-  given.push(...(await grantOrderOffers(shop, admin, payload, orderId, already)));
+  given.push(...(await grantOrderOffers(shop, admin, payload, orderId, already, orderCtx)));
   if (given.length) {
     await refreshFreebieLines(shop, orderId);
     await writeOrderGifts(shop, admin, orderId);
@@ -508,7 +692,7 @@ export async function grantFreebies(shop, admin, payload) {
 }
 
 // Order offers (first N orders, spend over $X) live when the order was placed
-async function grantOrderOffers(shop, admin, payload, orderId, already) {
+async function grantOrderOffers(shop, admin, payload, orderId, already, orderCtx = {}) {
   const at = new Date(payload.created_at ?? Date.now()).getTime();
   const offers = (await db.freebie.findMany({ where: { shop, active: true, kind: { in: ORDER_KINDS }, stock: { gt: 0 } }, orderBy: { id: "asc" } })).filter(
     (f) => phaseOf(f, at) === "live" && !already.some((g) => g.freebieId === f.id),
@@ -536,7 +720,7 @@ async function grantOrderOffers(shop, admin, payload, orderId, already) {
     if (f.kind === "minSpend" && !(subtotal >= (f.minSubtotal ?? Infinity))) continue;
     if (f.kind === "firstOrders" && !(await claimPlace(f.id))) continue;
     const grant = { shop, freebieId: f.id, orderId, orderName: payload.name ?? null, customerId: payload.customer?.admin_graphql_api_id ?? null, productId: inStock[0] };
-    const n = await give(admin, f, 1, grant);
+    const n = await give(admin, f, 1, grant, orderCtx);
     if (!n) {
       if (f.kind === "firstOrders") await releasePlace(f.id);
       continue;
@@ -584,7 +768,13 @@ export async function returnFreebies(shop, admin, orderId) {
   for (const g of grants) {
     const r = await db.freebieGrant.updateMany({ where: { id: g.id, returnedAt: null }, data: { returnedAt: new Date() } });
     if (!r.count) continue;
-    if (g.locationId) {
+    if (g.lineItemId) {
+      // A line on the order: Shopify restocks it with the cancellation (if
+      // restocking was chosen); a gift of its own goes back to its count
+      const f0 = await db.freebie.findUnique({ where: { id: g.freebieId } });
+      if (f0?.inventoryItemId) await db.freebie.update({ where: { id: f0.id }, data: { given: Math.max(0, (f0.given ?? 0) - g.quantity) } });
+      else await giveBack(g.freebieId, g.quantity);
+    } else if (g.locationId) {
       // A store product: back into its Shopify stock where it came from
       const f0 = await db.freebie.findUnique({ where: { id: g.freebieId } });
       if (!admin) admin = await unauthenticated.admin(shop).then((x) => x.admin).catch(() => null);
@@ -632,7 +822,8 @@ const lineProducts = (s) => {
 // such part if the order ships in parts). Not touched once a box is packed.
 export async function refreshFreebieLines(shop, orderId) {
   const [grants, shipments] = await Promise.all([
-    db.freebieGrant.findMany({ where: { shop, orderId, returnedAt: null } }),
+    // Gifts that are lines on the order ship as those lines
+    db.freebieGrant.findMany({ where: { shop, orderId, returnedAt: null, lineItemId: null } }),
     db.shipment.findMany({ where: { shop, orderId }, orderBy: [{ partIndex: "asc" }, { id: "asc" }] }),
   ]);
   if (!shipments.length) return;

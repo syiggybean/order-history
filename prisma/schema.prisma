@@ -380,6 +380,12 @@ model NotifySubscriber {
   purchasedAt    DateTime?
   // "wishlist" when added automatically because it's on the customer's wishlist
   source         String?
+  // "Email me when available" on a sold-out product: waiting for it to come
+  // back (this variant, or any when null); emailed once, then done until they
+  // sign up again
+  wantsRestock      Boolean   @default(false)
+  restockVariantId  String?
+  restockNotifiedAt DateTime?
 
   @@unique([shop, productId, email])
   @@index([shop, email])
@@ -848,6 +854,8 @@ model WishlistProduct {
 model WishlistSettings {
   shop           String  @id
   restockEmails  Boolean @default(true)
+  // "Email me when available" sign-ups on sold-out products
+  restockSignups Boolean @default(true)
   preorderEmails Boolean @default(true)
   minStock       Int     @default(1)
   cooldownDays   Int     @default(7)
@@ -1704,8 +1712,11 @@ model FreebieGrant {
   productId  String
   quantity   Int
   // Taken from Shopify stock at this location (a store product as the gift);
-  // null: from the freebie's own count
+  // null: from the freebie's own count, or by the order line below
   locationId String?
+  // The $0 line MonkeyBean added to the Shopify order for it (null: not on the
+  // order, so it's packed as an extra line in the box)
+  lineItemId String?
   returnedAt DateTime?
   createdAt  DateTime  @default(now())
 

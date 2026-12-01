@@ -50,6 +50,7 @@ export async function saveWishSettings(shop, input) {
     where: { shop },
     data: {
       restockEmails: input.restockEmails !== undefined ? Boolean(input.restockEmails) : cur.restockEmails,
+      restockSignups: input.restockSignups !== undefined ? Boolean(input.restockSignups) : cur.restockSignups,
       preorderEmails: input.preorderEmails !== undefined ? Boolean(input.preorderEmails) : cur.preorderEmails,
       minStock: n(input.minStock, 1, 100000, cur.minStock),
       cooldownDays: n(input.cooldownDays, 0, 365, cur.cooldownDays),

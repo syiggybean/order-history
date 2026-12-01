@@ -6,6 +6,7 @@ import { NoAccess } from "../components/NoAccess";
 import { can, denied, getStaff, loadWithAccess } from "../permissions.server";
 import { errorMessage } from "../preorders.server";
 import { refreshReportProducts, saveWishSettings, wishlistMetrics, wishlistReport } from "../wishlist.server";
+import { restockSignupStats, sweep } from "../back-in-stock.server";
 
 const PERIODS = [7, 30, 90];
 
@@ -35,6 +36,8 @@ export const loader = async ({ request }) => {
   return {
     ...report,
     metrics: await wishlistMetrics(shop, { days }),
+    signups: await restockSignupStats(shop, admin).catch((e) => (console.error("[restock] stats:", errorMessage(e)), { waiting: 0, sent: 0, top: [] })),
+    signupEmbedUrl: `https://admin.shopify.com/store/${handle}/themes/current/editor?context=apps${apiKey ? `&activateAppId=${apiKey}/back-in-stock` : ""}`,
     shopAdmin: `https://admin.shopify.com/store/${handle}`,
     embedUrl: `https://admin.shopify.com/store/${handle}/themes/current/editor?context=apps${apiKey ? `&activateAppId=${apiKey}/wishlist-embed` : ""}`,
     canManage: can(user, "wishlist", "manage"),
@@ -42,7 +45,7 @@ export const loader = async ({ request }) => {
   };
 };
 
-const NEEDS = { refresh: "view", settings: "manage" };
+const NEEDS = { refresh: "view", settings: "manage", signups: "manage", checkSignups: "manage" };
 
 export const action = async ({ request }) => {
   const { admin, session, user } = await getStaff(request);
@@ -55,6 +58,12 @@ export const action = async ({ request }) => {
       const r = await refreshReportProducts(session.shop, admin, { force: true });
       return { intent, ok: true, refreshed: r.refreshed, restocked: r.restocked.length };
     }
+    if (intent === "signups") {
+      await saveWishSettings(session.shop, { restockSignups: form.get("on") === "1" });
+      return { intent, ok: true };
+    }
+    // Check everything people are waiting on now (normally automatic)
+    if (intent === "checkSignups") return { intent, ok: true, ...(await sweep(session.shop, admin)) };
     if (intent === "settings") {
       await saveWishSettings(session.shop, {
         restockEmails: form.get("restockEmails") === "1",
@@ -233,6 +242,69 @@ function fmtDate(s) {
   return s ? new Date(s).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "—";
 }
 
+// "Email me when available" on sold-out products
+function Signups({ settings, signups, embedUrl, canManage, onOpen }) {
+  const toggle = useFetcher();
+  const check = useFetcher();
+  const on = toggle.formData ? toggle.formData.get("on") === "1" : settings.restockSignups !== false;
+  return (
+    <s-section heading="Email me when available">
+      <s-paragraph>
+        On every product page, while the chosen item is sold out, customers can leave their email. Each gets one email when it's back in stock with at least{" "}
+        {settings.minStock} available (the minimum set below). Pre-order products keep their countdown's own sign-up while it's showing.
+      </s-paragraph>
+      <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", margin: "10px 0" }}>
+        <Stat label="Waiting" value={signups.waiting} note="sign-ups not emailed yet" />
+        <Stat label="Back-in-stock emails sent" value={signups.sent} note="to people who signed up" />
+      </div>
+      <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+        <label style={{ display: "flex", gap: "8px", alignItems: "center" }}>
+          <input type="checkbox" checked={on} disabled={!canManage || toggle.state !== "idle"} onChange={(e) => toggle.submit({ intent: "signups", on: e.target.checked ? "1" : "" }, { method: "post" })} />
+          Take sign-ups and send the emails
+        </label>
+        <s-button href={embedUrl} target="_blank">
+          Turn on the “Back in stock” app embed
+        </s-button>
+        {canManage && (
+          <s-button variant="tertiary" onClick={() => check.submit({ intent: "checkSignups" }, { method: "post" })} {...(check.state !== "idle" ? { loading: true } : {})}>
+            Check stock now
+          </s-button>
+        )}
+        {check.data?.intent === "checkSignups" && check.data.ok && <span style={muted}>{check.data.emailed ? `${check.data.emailed} email${check.data.emailed === 1 ? "" : "s"} queued.` : "Nothing back in stock yet."}</span>}
+        {(toggle.data?.error || check.data?.error) && <span style={{ ...muted, color: "#b42318" }}>{toggle.data?.error ?? check.data?.error}</span>}
+      </div>
+      {signups.top.length > 0 && (
+        <div style={{ marginTop: "12px", overflowX: "auto", border: "1px solid #e3e3e3", borderRadius: "8px" }}>
+          <table style={{ borderCollapse: "collapse", width: "100%" }}>
+            <thead>
+              <tr>
+                <th style={head}>Most waited for</th>
+                <th style={{ ...head, textAlign: "right" }}>Waiting</th>
+              </tr>
+            </thead>
+            <tbody>
+              {signups.top.map((t) => (
+                <tr key={t.productId}>
+                  <td style={cell}>
+                    <button type="button" onClick={() => onOpen(t.productId)} style={{ appearance: "none", border: 0, background: "none", padding: 0, font: "inherit", color: "#005bd3", cursor: "pointer", textAlign: "left" }}>
+                      {t.title ?? t.productId.split("/").pop()}
+                    </button>
+                  </td>
+                  <td style={num}>{t.count.toLocaleString()}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div style={{ ...muted, marginTop: "8px" }}>
+        Stock is checked whenever it changes in Shopify, and every 30 minutes as a backstop. The emails use the same mailbox, tracking and unsubscribe link as the
+        other emails here.
+      </div>
+    </s-section>
+  );
+}
+
 function EmailSettings({ settings, canManage }) {
   const fetcher = useFetcher();
   const [restock, setRestock] = useState(settings.restockEmails);
@@ -326,7 +398,7 @@ export default function Wishlists() {
 }
 
 function WishlistsPage() {
-  const { totals, rows, settings, shopAdmin, embedUrl, canManage, canEditDates, metrics } = useLoaderData();
+  const { totals, rows, settings, shopAdmin, embedUrl, canManage, canEditDates, metrics, signups, signupEmbedUrl } = useLoaderData();
   const [, setSearchParams] = useSearchParams();
   const refresher = useFetcher();
   const revalidator = useRevalidator();
@@ -431,6 +503,8 @@ function WishlistsPage() {
         )}
         <div style={{ ...muted, marginTop: "8px" }}>Top {rows.length} products. Stock updates on its own when it changes in Shopify.</div>
       </s-section>
+
+      <Signups settings={settings} signups={signups} embedUrl={signupEmbedUrl} canManage={canManage} onOpen={setQuickView} />
 
       <EmailSettings settings={settings} canManage={canManage} />
 

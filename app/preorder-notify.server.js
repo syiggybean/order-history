@@ -88,6 +88,23 @@ export async function subscribe(shop, { productId, email, customerId }) {
   return { already: false };
 }
 
+// "Email me when available" on a sold-out product (any product, pre-order or
+// not). One email when it's back, then the sign-up is done.
+export const RESTOCK_SIGNUP_KIND = "restock_signup";
+export async function subscribeRestock(shop, { productId, variantId = null, email, customerId = null }) {
+  const e = String(email ?? "").trim().toLowerCase();
+  if (!EMAIL.test(e)) throw new NotifyError("Please enter a valid email address.");
+  const s = await db.wishlistSettings.findUnique({ where: { shop } });
+  if (s && s.restockSignups === false) throw new NotifyError("Sign-ups aren't open right now.");
+  const v = variantId && /^gid:\/\/shopify\/ProductVariant\/\d+$/.test(variantId) ? variantId : null;
+  const existing = await db.notifySubscriber.findUnique({ where: { shop_productId_email: { shop, productId, email: e } } });
+  const already = Boolean(existing?.wantsRestock && !existing.restockNotifiedAt && !existing.unsubscribedAt && existing.restockVariantId === v);
+  const data = { wantsRestock: true, restockVariantId: v, restockNotifiedAt: null, unsubscribedAt: null, purchasedAt: null };
+  if (existing) await db.notifySubscriber.update({ where: { id: existing.id }, data });
+  else await db.notifySubscriber.create({ data: { shop, productId, email: e, customerId: customerId ? String(customerId) : null, token: newToken(), ...data } });
+  return { already };
+}
+
 export async function unsubscribe(token) {
   const sub = await db.notifySubscriber.findUnique({ where: { token } });
   if (!sub) return null;
@@ -162,7 +179,7 @@ async function wishlistPreorderEmailsOn(shop) {
 // onlyEmails limits it to those addresses (back-in-stock goes to wishlisters only).
 export async function createCampaign(shop, { window = null, productId = null, kind, dedupeKey, product, productUrl, onlyEmails = null }) {
   const pid = window?.productId ?? productId;
-  if (kind !== TEST_KIND && kind !== RESTOCK_KIND && (await wishlistPreorderEmailsOn(shop))) {
+  if (kind !== TEST_KIND && kind !== RESTOCK_KIND && kind !== RESTOCK_SIGNUP_KIND && (await wishlistPreorderEmailsOn(shop))) {
     await addWishlistSubscribers(shop, pid);
   }
   const recipients = await db.notifySubscriber.findMany({
@@ -232,6 +249,13 @@ const whenText = (date) =>
 export function emailContent(kind, campaign, fromWishlist = false) {
   const title = campaign.title ?? "your pre-order";
   const closes = campaign.closesAt ? whenText(campaign.closesAt) : null;
+  if (kind === RESTOCK_SIGNUP_KIND)
+    return {
+      subject: `Back in stock: ${title}`,
+      heading: "Back in stock",
+      body: `You asked us to let you know, so here it is: ${title} is available again. Popular items can go quickly, so don't wait too long.`,
+      button: "Shop now",
+    };
   if (kind === RESTOCK_KIND)
     return {
       subject: `Back in stock: ${title}`,
@@ -376,7 +400,7 @@ export async function recordClick(token) {
   if (!campaign?.productUrl) return null;
   const url = new URL(campaign.productUrl);
   url.searchParams.set("oh_ref", token);
-  url.searchParams.set("utm_source", send.kind === RESTOCK_KIND ? "wishlist-email" : "preorder-email");
+  url.searchParams.set("utm_source", send.kind === RESTOCK_KIND ? "wishlist-email" : send.kind === RESTOCK_SIGNUP_KIND ? "restock-email" : "preorder-email");
   url.searchParams.set("utm_medium", "email");
   url.searchParams.set("utm_campaign", send.kind);
   return url.toString();

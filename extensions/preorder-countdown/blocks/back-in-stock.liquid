@@ -1,0 +1,153 @@
+{%- comment -%}
+  Back in stock (from the MonkeyBean app)
+
+  An app embed: turn it on once under Online Store → Themes → Customize →
+  App embeds. On every product page, while the chosen variant is sold out, it
+  shows "Email me when available" under the buy button. Customers get one
+  email when it's back (MonkeyBean → Wishlists sets the minimum stock).
+  On pre-order products the countdown block's own sign-up takes over while
+  it's showing.
+{%- endcomment -%}
+{%- if template.name == 'product' and product -%}
+  {%- capture variants_json -%}
+    {%- for v in product.variants -%}"{{ v.id }}":{{ v.available | json }}{%- unless forloop.last -%},{%- endunless -%}{%- endfor -%}
+  {%- endcapture -%}
+  <div class="ohbis" data-ohbis hidden style="--ohbis-accent: {{ block.settings.accent }}; --ohbis-text: {{ block.settings.button_text_color }};">
+    <p class="ohbis__title">{{ block.settings.heading | escape }}</p>
+    <form class="ohbis__form" data-ohbis-form novalidate>
+      <input
+        class="ohbis__input"
+        type="email"
+        name="email"
+        required
+        autocomplete="email"
+        placeholder="{{ block.settings.placeholder | escape }}"
+        aria-label="Email address"
+        value="{{ customer.email | escape }}"
+      >
+      <input type="text" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" class="ohbis__hp">
+      <button class="ohbis__button" type="submit">{{ block.settings.button | escape }}</button>
+    </form>
+    <p class="ohbis__msg" data-ohbis-msg role="status"></p>
+  </div>
+  <script type="application/json" data-ohbis-data>
+    {
+      "productId": {{ product.id | json }},
+      "variant": {{ product.selected_or_first_available_variant.id | json }},
+      "variants": { {{ variants_json }} },
+      "thanks": {{ block.settings.thanks | json }},
+      "after": {{ block.settings.after_selector | json }}
+    }
+  </script>
+  <script>
+    (function () {
+      var data = document.querySelector('[data-ohbis-data]');
+      var box = document.querySelector('[data-ohbis]');
+      if (!data || !box) return;
+      var d;
+      try { d = JSON.parse(data.textContent); } catch (e) { return; }
+      var form = box.querySelector('[data-ohbis-form]');
+      var msg = box.querySelector('[data-ohbis-msg]');
+      var root = (window.Shopify && window.Shopify.routes && window.Shopify.routes.root) || '/';
+      var GENERIC = 'Something went wrong. Please try again.';
+      var store = function (k, v) { try { if (v === undefined) return window.localStorage.getItem(k); window.localStorage.setItem(k, v); } catch (e) { return null; } };
+
+      // Under the product's buy button (or where the theme setting says)
+      var productForm = function () {
+        var forms = document.querySelectorAll('form[action*="/cart/add"]');
+        for (var i = 0; i < forms.length; i++) {
+          var id = forms[i].querySelector('[name="id"]');
+          if (id && String(id.value) in d.variants) return forms[i];
+        }
+        return forms[0] || null;
+      };
+      var place = function () {
+        var target = null;
+        if (d.after) { try { target = document.querySelector(d.after); } catch (e) {} }
+        target = target || productForm();
+        if (target && box.previousElementSibling !== target) target.insertAdjacentElement('afterend', box);
+      };
+      var current = function () {
+        var f = productForm();
+        var input = f && f.querySelector('[name="id"]');
+        var v = input && input.value;
+        if (!v) v = new URLSearchParams(location.search).get('variant');
+        return v && String(v) in d.variants ? String(v) : String(d.variant);
+      };
+      // The pre-order countdown's own sign-up is showing for this product
+      var countdownHasIt = function () {
+        var s = window.OHPC_STATE && window.OHPC_STATE[String(d.productId)];
+        return !!(s && (s.phase === 'scheduled' || s.phase === 'closed' || s.soldOut));
+      };
+      var key = function (v) { return 'ohbis_signed_' + v; };
+      var last = null;
+      var render = function () {
+        var v = current();
+        var soldOut = d.variants[v] === false;
+        var show = soldOut && !countdownHasIt();
+        if (show) place();
+        box.hidden = !show;
+        if (v !== last) {
+          last = v;
+          var done = !!store(key(v));
+          form.hidden = done;
+          msg.textContent = done ? d.thanks : '';
+        }
+      };
+      form.addEventListener('submit', function (e) {
+        e.preventDefault();
+        var email = form.querySelector('[name="email"]');
+        var hp = form.querySelector('[name="website"]');
+        var btn = form.querySelector('[type="submit"]');
+        if (!email.value || (email.checkValidity && !email.checkValidity())) { msg.textContent = 'Please enter a valid email address.'; email.focus(); return; }
+        var v = current();
+        btn.disabled = true;
+        msg.textContent = '';
+        fetch(root + 'apps/purchase-history/restock', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({ productId: d.productId, variantId: v, email: email.value, website: hp ? hp.value : '' })
+        })
+          .then(function (r) { return r.json().catch(function () { return { ok: false }; }); })
+          .then(function (r) {
+            if (r && r.ok) { store(key(v), '1'); form.hidden = true; msg.textContent = d.thanks; }
+            else { msg.textContent = (r && r.error) || GENERIC; btn.disabled = false; }
+          })
+          .catch(function () { msg.textContent = GENERIC; btn.disabled = false; });
+      });
+      document.addEventListener('change', function () { setTimeout(render, 0); });
+      document.addEventListener('ohpc:state', render);
+      setInterval(render, 500);
+      render();
+    })();
+  </script>
+  <style>
+    .ohbis { margin: 14px 0; padding: 14px 16px; border: 1px solid rgba(0,0,0,.12); border-radius: 10px; font: inherit; }
+    .ohbis[hidden], .ohbis__form[hidden] { display: none; }
+    .ohbis__title { margin: 0 0 10px; font-weight: 600; }
+    .ohbis__form { display: flex; gap: 8px; flex-wrap: wrap; }
+    .ohbis__input { flex: 1 1 200px; min-width: 0; padding: 10px 12px; border: 1px solid rgba(0,0,0,.25); border-radius: 6px; font: inherit; }
+    .ohbis__button { padding: 10px 18px; border: 0; border-radius: 6px; background: var(--ohbis-accent); color: var(--ohbis-text); font: inherit; font-weight: 600; cursor: pointer; }
+    .ohbis__button:disabled { opacity: .6; cursor: default; }
+    .ohbis__hp { position: absolute; left: -9999px; width: 1px; height: 1px; opacity: 0; }
+    .ohbis__msg { margin: 8px 0 0; font-size: .9em; }
+    .ohbis__msg:empty { display: none; }
+    @media (max-width: 480px) { .ohbis__button { flex-basis: 100%; } }
+  </style>
+{%- endif -%}
+
+{% schema %}
+{
+  "name": "Back in stock",
+  "target": "body",
+  "settings": [
+    { "type": "text", "id": "heading", "label": "Heading", "default": "Sold out. Get an email when it's back." },
+    { "type": "text", "id": "placeholder", "label": "Email box placeholder", "default": "Your email address" },
+    { "type": "text", "id": "button", "label": "Button", "default": "Email me when available" },
+    { "type": "text", "id": "thanks", "label": "After signing up", "default": "You're on the list. We'll email you when it's back." },
+    { "type": "color", "id": "accent", "label": "Button colour", "default": "#1A1A1A" },
+    { "type": "color", "id": "button_text_color", "label": "Button text", "default": "#FFFFFF" },
+    { "type": "text", "id": "after_selector", "label": "Show it after (CSS selector)", "info": "Optional. Leave empty to show it under the buy button." }
+  ]
+}
+{% endschema %}

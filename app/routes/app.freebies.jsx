@@ -6,7 +6,8 @@ import { Flyout, useFlyoutClose } from "../components/Flyout";
 import { can, denied, getStaff, loadWithAccess } from "../permissions.server";
 import { errorMessage } from "../preorders.server";
 import { searchProducts } from "../preorder-windows.server";
-import { FreebieError, attachProducts, deleteFreebie, detachProduct, listFreebies, saveFreebie, searchGiftVariants, setImage } from "../freebies.server";
+import db from "../db.server";
+import { FreebieError, addEarlierGiftsToOrders, attachProducts, deleteFreebie, detachProduct, listFreebies, saveFreebie, searchGiftVariants, setImage } from "../freebies.server";
 
 // Freebies: free gifts attached to products. Shown on the product page while
 // there's stock; one per unit bought; packed with the order.
@@ -27,6 +28,17 @@ export const action = async ({ request }) => {
     if (intent === "search") return { intent, products: (await searchProducts(shop, admin, form.get("q"))).slice(0, 15) };
     // A product from the store to give away
     if (intent === "findGift") return { intent, variants: await searchGiftVariants(admin, form.get("q")) };
+    // Gifts given before they went on orders as $0 lines
+    if (intent === "giftLines") {
+      const order = String(form.get("orderName") ?? "").trim().replace(/^#/, "");
+      let orderId = null;
+      if (order) {
+        const g = await db.freebieGrant.findFirst({ where: { shop, orderName: `#${order}` } });
+        if (!g) return { intent, error: `No free gifts were given with #${order}.` };
+        orderId = g.orderId;
+      }
+      return { intent, ok: true, ...(await addEarlierGiftsToOrders(shop, admin, { orderId })) };
+    }
     if (!can(user, "freebies", "manage")) return denied("freebies", "manage");
     const id = Number(form.get("id")) || null;
     if (intent === "save") {
@@ -190,8 +202,9 @@ export default function Freebies() {
           an in-stock item to get one.
         </s-paragraph>
         {canManage && (
-          <div style={{ marginTop: "8px" }}>
+          <div style={{ marginTop: "8px", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
             <s-button onClick={() => setOpenId("new")}>New freebie for orders</s-button>
+            <EarlierGifts />
           </div>
         )}
         <div style={{ marginTop: "12px" }}>
@@ -305,6 +318,44 @@ export default function Freebies() {
         </s-section>
       )}
     </s-page>
+  );
+}
+
+// Gifts are $0 lines on their orders now; ones given before that can be added
+function EarlierGifts() {
+  const f = useFetcher();
+  const [open, setOpen] = useState(false);
+  const [order, setOrder] = useState("");
+  if (!open)
+    return (
+      <button type="button" style={{ ...linkBtn, fontSize: "13px" }} onClick={() => setOpen(true)}>
+        Add earlier gifts to their orders…
+      </button>
+    );
+  const d = f.data?.intent === "giftLines" ? f.data : null;
+  return (
+    <div style={{ flexBasis: "100%", display: "flex", flexDirection: "column", gap: "6px", fontSize: "13px", border: "1px solid #e3e3e3", borderRadius: "10px", padding: "10px 12px", background: "#fafafa" }}>
+      <span>
+        Free gifts now go on the Shopify order as a $0 line. This adds gifts given before that to their orders, where the box hasn't been packed yet. Customers aren't
+        emailed.
+      </span>
+      <span style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
+        <input value={order} onChange={(e) => setOrder(e.target.value)} placeholder="Order # (empty: all)" aria-label="Order number" style={{ ...input, width: "170px" }} />
+        <s-button onClick={() => f.submit({ intent: "giftLines", orderName: order }, { method: "post" })} {...(f.state !== "idle" ? { loading: true } : {})}>
+          {order.trim() ? `Add to #${order.trim().replace(/^#/, "")}` : "Add to all"}
+        </s-button>
+        <button type="button" style={{ ...linkBtn, fontSize: "13px" }} onClick={() => setOpen(false)}>
+          Close
+        </button>
+      </span>
+      {d?.error && <span style={{ color: "#b42318" }}>{d.error}</span>}
+      {d?.ok && (
+        <span>
+          {d.done.length ? `Added: ${d.done.map((x) => `${x.orderName} (${x.title})`).join(", ")}.` : "Nothing to add."}
+          {d.skipped.length ? ` Not added: ${d.skipped.map((x) => `${x.orderName} (${x.why})`).join("; ")}.` : ""}
+        </span>
+      )}
+    </div>
   );
 }
 

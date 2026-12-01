@@ -3,7 +3,7 @@ import db from "./db.server";
 import { methodRulesOf } from "./components/shipping/methods";
 import { unauthenticated } from "./shopify.server";
 import { dayInStore, errorMessage, gql, toDay } from "./preorders.server";
-import { refreshFreebieLines, returnFreebies } from "./freebies.server";
+import { markGiftLines, refreshFreebieLines, returnFreebies } from "./freebies.server";
 
 // ---------------------------------------------------------------------------
 // Shipping hub: shipments, readiness and holds
@@ -243,6 +243,8 @@ async function upsertShipment(shop, data) {
     await returnFreebies(shop, null, fields.orderId).catch((e) => console.error(`[freebies] return ${fields.orderName}:`, errorMessage(e)));
     return;
   }
+  // Free gifts that are lines on the order: flagged, and scannable
+  fields.lines = await markGiftLines(shop, fields.orderId, fields.lines).catch(() => fields.lines);
   if (!existing) {
     await db.shipment.create({ data: { shop, ...fields, syncedAt: new Date() } });
     await placeFreebies(shop, fields.orderId);
