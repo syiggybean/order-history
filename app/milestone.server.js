@@ -615,9 +615,101 @@ const PRODUCT_SET = `#graphql
     }
   }`;
 
+// ---------------------------------------------------------------------------
+// Sales channels: imports go on every channel (Online Store, Shop, POS…). A
+// draft is on them already, so it shows the moment it's made active.
+// Needs the write_publications permission.
+// ---------------------------------------------------------------------------
+
+const CHANNEL_LIST = `#graphql
+  query MilestoneChannels($after: String) {
+    publications(first: 50, after: $after, catalogType: APP) {
+      nodes { id name catalog { title } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+const PUBLISH = `#graphql
+  mutation MilestonePublish($id: ID!, $input: [PublicationInput!]!) {
+    publishablePublish(id: $id, input: $input) { userErrors { field message } }
+  }`;
+const ON_CHANNELS = `#graphql
+  query MilestoneOnChannels($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      ... on Product {
+        id
+        title
+        status
+        featuredMedia { preview { image { url(transform: { maxWidth: 80 }) } } }
+        resourcePublicationsV2(first: 50, catalogType: APP) { nodes { isPublished publication { id } } }
+      }
+    }
+  }`;
+
+const NO_PERMISSION = "MonkeyBean needs permission to add products to sales channels. Open MonkeyBean from Shopify admin and approve the new permission, then try again.";
+const permissionProblem = (e) => /access denied|write_publications|not approved/i.test(errorMessage(e) + JSON.stringify(e?.body ?? ""));
+
+export async function salesChannels(admin) {
+  const found = [];
+  let after = null;
+  for (let page = 0; page < 5; page++) {
+    const conn = (await gql(admin, CHANNEL_LIST, { after }))?.publications;
+    for (const p of conn?.nodes ?? []) if (p?.id) found.push({ id: p.id, name: p.name || p.catalog?.title || "Sales channel" });
+    if (!conn?.pageInfo?.hasNextPage) break;
+    after = conn.pageInfo.endCursor;
+  }
+  return found;
+}
+
+// One product onto every channel. { ok, channels } or { ok: false, error }
+async function publishEverywhere(admin, productId, channels) {
+  if (!channels.length) return { ok: false, error: "No sales channels found." };
+  try {
+    const r = (await gql(admin, PUBLISH, { id: productId, input: channels.map((c) => ({ publicationId: c.id })) }))?.publishablePublish;
+    if (!r) return { ok: false, error: NO_PERMISSION };
+    if (r.userErrors?.length) return { ok: false, error: r.userErrors.map((e) => e.message).join("; ") };
+    return { ok: true, channels: channels.length };
+  } catch (e) {
+    return { ok: false, error: permissionProblem(e) ? NO_PERMISSION : errorMessage(e) };
+  }
+}
+
+// Products made from Milestone that aren't on any sales channel (deleted ones left out)
+export async function unlistedImports(shop, admin) {
+  const rows = await db.milestoneItem.findMany({ where: { shop, status: "created", productId: { not: null } }, orderBy: { updatedAt: "desc" } });
+  const ids = [...new Set(rows.map((r) => r.productId))];
+  const out = [];
+  for (let i = 0; i < ids.length; i += 100) {
+    const nodes = (await gql(admin, ON_CHANNELS, { ids: ids.slice(i, i + 100) }))?.nodes ?? [];
+    for (const p of nodes) {
+      if (!p?.id || p.status === "ARCHIVED") continue;
+      if ((p.resourcePublicationsV2?.nodes ?? []).some((n) => n.isPublished)) continue;
+      out.push({ productId: p.id, title: p.title, status: p.status, imageUrl: p.featuredMedia?.preview?.image?.url ?? null });
+    }
+  }
+  return out;
+}
+
+// Earlier imports onto every sales channel
+export async function publishImports(shop, admin, productIds) {
+  const mine = new Set((await db.milestoneItem.findMany({ where: { shop, status: "created", productId: { in: productIds.map(String) } } })).map((r) => r.productId));
+  const channels = await salesChannels(admin);
+  const results = [];
+  for (const id of productIds.map(String)) {
+    if (!mine.has(id)) {
+      results.push({ productId: id, ok: false, error: "Not a product made from Milestone." });
+      continue;
+    }
+    const r = await publishEverywhere(admin, id, channels);
+    results.push({ productId: id, ...r });
+    if (r.error === NO_PERMISSION) break;
+  }
+  return { results, channels: channels.map((c) => c.name) };
+}
+
 // items: [{ msCode, jan, title, maker, category, price, cost, sku, images }]
 export async function createDrafts(shop, admin, items, user) {
   const results = [];
+  let channels = null;
   for (const x of items) {
     const title = String(x.title ?? "").trim();
     const price = Number(x.price);
@@ -655,7 +747,11 @@ export async function createDrafts(shop, admin, items, user) {
         create: { shop, msCode: x.msCode, status: "created", productId: product.id, by: user?.name ?? null },
         update: { status: "created", productId: product.id, by: user?.name ?? null },
       });
-      results.push({ msCode: x.msCode, ok: true, productId: product.id, title: product.title });
+      // On every sales channel; a problem there doesn't undo the product
+      channels ??= await salesChannels(admin).catch(() => []);
+      const pub = await publishEverywhere(admin, product.id, channels);
+      if (!pub.ok) console.error(`[milestone] ${product.title}: not added to sales channels (${pub.error})`);
+      results.push({ msCode: x.msCode, ok: true, productId: product.id, title: product.title, channels: pub.ok ? pub.channels : 0, channelError: pub.ok ? null : pub.error });
     } catch (e) {
       results.push({ msCode: x.msCode, ok: false, error: e instanceof MilestoneError ? e.message : errorMessage(e) });
     }

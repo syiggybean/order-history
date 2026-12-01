@@ -5,16 +5,26 @@ import { NoAccess } from "../components/NoAccess";
 import { ProductThumb, preloadImages } from "../components/shipping/ui";
 import { can, denied, getStaff, loadWithAccess } from "../permissions.server";
 import { errorMessage } from "../preorders.server";
-import { MilestoneError, RANGES, createDrafts, dismiss, getSettings, loadDetails, saveMarkup, suggestions } from "../milestone.server";
+import { MilestoneError, RANGES, createDrafts, dismiss, getSettings, loadDetails, publishImports, saveMarkup, suggestions, unlistedImports } from "../milestone.server";
 
 // Milestone: what's been invoiced on Milestone's B2B site that the shop
 // doesn't sell yet, with a draft product made in one go.
 
 export const loader = async ({ request }) => {
-  const { session, user, noAccess } = await loadWithAccess(request, "purchaseOrders", "view");
+  const { admin, session, user, noAccess } = await loadWithAccess(request, "purchaseOrders", "view");
   if (noAccess) return { noAccess: true };
   const settings = await getSettings(session.shop);
+  // Earlier imports that aren't on any sales channel (so they don't show anywhere)
+  let unlisted = [];
+  let unlistedError = null;
+  try {
+    unlisted = await unlistedImports(session.shop, admin);
+  } catch (e) {
+    unlistedError = errorMessage(e);
+  }
   return {
+    unlisted,
+    unlistedError,
     canCreate: can(user, "purchaseOrders", "generate"),
     yenRate: settings.yenRate ?? null,
     markupPercent: settings.markupPercent ?? null,
@@ -39,6 +49,7 @@ export const action = async ({ request }) => {
       await dismiss(shop, JSON.parse(String(form.get("codes") ?? "[]")).map(String), user, intent === "undismiss");
       return { intent, ok: true };
     }
+    if (intent === "publish") return { intent, ok: true, ...(await publishImports(shop, admin, JSON.parse(String(form.get("ids") ?? "[]")))) };
     if (intent === "create") return { intent, ok: true, results: await createDrafts(shop, admin, JSON.parse(String(form.get("items") ?? "[]")), user) };
   } catch (e) {
     if (!(e instanceof MilestoneError)) console.error(`[milestone] ${intent}:`, e);
@@ -209,7 +220,7 @@ export default function Milestone() {
         <s-paragraph>
           Reads your invoices on Milestone's B2B site and suggests the invoiced items the shop doesn't sell yet (no product with that JAN code as its
           barcode or SKU). Pick the ones to add and they're made in Shopify as draft products with Milestone's photos, the maker as vendor and the JAN as
-          barcode. Nothing is published.
+          barcode, and put on every sales channel (as drafts they stay hidden until you make them active).
         </s-paragraph>
         {!data.loginSet && (
           <s-banner tone="warning">
@@ -305,6 +316,8 @@ export default function Milestone() {
           <s-paragraph>{error}</s-paragraph>
         </s-banner>
       )}
+
+      <Unlisted data={data} />
 
       {result?.unread?.length > 0 && (
         <s-banner tone="warning">
@@ -455,6 +468,7 @@ export default function Milestone() {
                                 )}
                                 {st === "dismissed" && <span style={pill("#f1f1f1", "#616161")}>Not selling{x.markedBy ? ` (${x.markedBy})` : ""}</span>}
                                 {res && !res.ok && <span style={{ color: "#b42318", fontSize: "12px" }}>{res.error}</span>}
+                                {res?.ok && res.channelError && <span style={{ color: "#b42318", fontSize: "12px" }}>Not added to sales channels: {res.channelError}</span>}
                                 {x.detailsError && <span style={{ ...small, color: "#8a4b00" }}>Couldn't read its Milestone page: {x.detailsError}</span>}
                               </span>
                             </div>
@@ -538,5 +552,68 @@ export default function Milestone() {
         </s-section>
       )}
     </s-page>
+  );
+}
+
+// Earlier imports on no sales channel: add them to every channel
+function Unlisted({ data }) {
+  const pub = useFetcher();
+  const [fixed, setFixed] = useState({}); // productId → result
+  useEffect(() => {
+    if (pub.state !== "idle" || pub.data?.intent !== "publish" || !pub.data.ok) return;
+    setFixed((f) => ({ ...f, ...Object.fromEntries(pub.data.results.map((r) => [r.productId, r])) }));
+  }, [pub.state, pub.data]);
+  const list = (data.unlisted ?? []).filter((p) => !fixed[p.productId]?.ok);
+  const failed = Object.values(fixed).filter((r) => !r.ok);
+  const doneCount = Object.values(fixed).filter((r) => r.ok).length;
+  if (data.unlistedError)
+    return (
+      <s-banner tone="warning">
+        <s-paragraph>Couldn't check which imported products are on sales channels: {data.unlistedError}</s-paragraph>
+      </s-banner>
+    );
+  if (!list.length && !doneCount) return null;
+  const send = (ids) => pub.submit({ intent: "publish", ids: JSON.stringify(ids) }, { method: "post" });
+  return (
+    <s-section heading={list.length ? `Imported but not on any sales channel (${list.length})` : "Imported products"}>
+      {list.length > 0 && (
+        <s-paragraph>
+          These were made from Milestone before imports went on sales channels, so they don't show in the online store or anywhere else, even when active.
+        </s-paragraph>
+      )}
+      {doneCount > 0 && (
+        <div style={{ fontSize: "13px", color: "#0c5132", margin: "6px 0" }}>
+          {doneCount} added to every sales channel{pub.data?.channels?.length ? ` (${pub.data.channels.join(", ")})` : ""}.
+        </div>
+      )}
+      {failed.length > 0 && <div style={{ fontSize: "13px", color: "#b42318", margin: "6px 0" }}>{[...new Set(failed.map((r) => r.error))].join(" ")}</div>}
+      {list.length > 0 && (
+        <>
+          {data.canCreate && (
+            <div style={{ margin: "8px 0" }}>
+              <s-button variant="primary" onClick={() => send(list.map((p) => p.productId))} {...(pub.state !== "idle" ? { loading: true } : {})}>
+                Add {list.length === 1 ? "it" : `all ${list.length}`} to every sales channel
+              </s-button>
+            </div>
+          )}
+          <div style={{ border: "1px solid #e3e3e3", borderRadius: "10px", overflow: "hidden" }}>
+            {list.map((p) => (
+              <div key={p.productId} style={{ display: "flex", gap: "10px", alignItems: "center", padding: "8px 10px", borderBottom: "1px solid #f0f0f0", fontSize: "13px" }}>
+                <ProductThumb src={p.imageUrl} />
+                <a href={adminLink(p.productId)} target="_top" style={{ flex: 1, minWidth: 0 }}>
+                  {p.title} ↗
+                </a>
+                <span style={pill(p.status === "ACTIVE" ? "#e3f5e8" : "#f1f1f1", p.status === "ACTIVE" ? "#0c5132" : "#616161")}>{p.status === "ACTIVE" ? "Active" : "Draft"}</span>
+                {data.canCreate && (
+                  <s-button variant="tertiary" onClick={() => send([p.productId])} {...(pub.state !== "idle" ? { disabled: true } : {})}>
+                    Add to channels
+                  </s-button>
+                )}
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+    </s-section>
   );
 }
