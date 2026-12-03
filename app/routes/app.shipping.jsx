@@ -951,7 +951,12 @@ function ShipmentRow({ s, i, mode, canOutside, canReview, selection }) {
             type="checkbox"
             checked={checked}
             disabled={selection.disabled}
-            onChange={() => gate(() => selection.toggle(s.id))}
+            // Shift-click ticks (or unticks) every row between this and the last one clicked
+            onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+            onChange={(e) => {
+              const shift = Boolean(e.nativeEvent?.shiftKey);
+              gate(() => selection.toggle(s.id, shift));
+            }}
             aria-label={`Select ${s.orderName}${s.part ? ` part ${s.part}` : ""}`}
             style={{ width: "16px", height: "16px" }}
           />
@@ -1071,6 +1076,33 @@ function ShipmentTable({ list, filter, state, canOutside, canReview = false, sel
     onRows?.(rows.shipments);
   }, [rows, onRows]);
 
+  // Shift-click: everything between the last box clicked and this one takes
+  // this one's new state. When ticking, orange rows in between are left out:
+  // their note pops up when they're ticked one by one.
+  const anchor = useRef(null);
+  const [skipped, setSkipped] = useState(0);
+  const rangeSelection = selection && {
+    ...selection,
+    toggle: (id, shift = false) => {
+      const ids = rows.shipments.map((x) => x.id);
+      const from = anchor.current;
+      anchor.current = id;
+      setSkipped(0);
+      const a = ids.indexOf(from);
+      const b = ids.indexOf(id);
+      if (!shift || from == null || a < 0 || b < 0 || a === b) return selection.toggle(id);
+      const on = !selection.has(id);
+      const between = rows.shipments.slice(Math.min(a, b), Math.max(a, b) + 1);
+      // Unticking takes them all; ticking leaves out orange rows (their note shows when ticked one by one)
+      const take = on ? between.filter((x) => x.id === id || x.id === from || !x.notice) : between;
+      selection.setMany(
+        take.map((x) => x.id),
+        on,
+      );
+      if (on) setSkipped(between.length - take.length);
+    },
+  };
+
   const loading = fetcher.state !== "idle";
   const more = () => {
     if (!rows.hasMore || loading) return;
@@ -1118,6 +1150,13 @@ function ShipmentTable({ list, filter, state, canOutside, canReview = false, sel
     <>
       <div style={{ ...small, marginBottom: "6px" }}>
         {rows.total.toLocaleString()} shipment{rows.total === 1 ? "" : "s"}, {filter.sort === "newest" ? "newest" : "oldest"} orders first
+        {selection && !selection.disabled ? ". Shift-click a box to tick every row since the last one you clicked" : ""}
+        {skipped > 0 && (
+          <span style={{ color: "#8a4b00" }}>
+            {" "}
+            · {skipped} orange row{skipped === 1 ? " was" : "s were"} left out: tick {skipped === 1 ? "it" : "them"} to see the note first
+          </span>
+        )}
       </div>
       <div ref={ref} onScroll={onScroll} style={{ ...box, maxHeight: "640px" }}>
         <table style={{ borderCollapse: "collapse", width: "100%", fontSize: "13px" }}>
@@ -1132,7 +1171,7 @@ function ShipmentTable({ list, filter, state, canOutside, canReview = false, sel
           </thead>
           <tbody>
             {rows.shipments.map((s, i) => (
-              <ShipmentRow key={s.id} s={s} i={i} mode={state} canOutside={canOutside && state !== "batch"} canReview={canReview} selection={selection} />
+              <ShipmentRow key={s.id} s={s} i={i} mode={state} canOutside={canOutside && state !== "batch"} canReview={canReview} selection={rangeSelection} />
             ))}
             {loading && (
               <tr>
