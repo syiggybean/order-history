@@ -90,6 +90,7 @@ function viewBox(s, flags, bins) {
     packAcked: !notice || s.packAckKey === s.noticeKey,
     flags: flags?.get(s.orderId) ?? [],
     stockFlag: s.flag,
+    hazmat: Boolean(s.hazmat),
     label: labelViewOf(s),
   };
 }
@@ -341,8 +342,11 @@ export async function packQueue(shop, batchId, { debug = false } = {}) {
         usualContents: usual ?? null,
       }
     : null;
+  // Limited Quantity hazmat boxes buy their label from Stamps.com
+  const hazmat = rows.some((r) => r.hazmat) ? await (await import("./hazmat.server")).hazmatStatus(shop) : null;
   return {
     pkg: packageSettingsOf(settings),
+    hazmat,
     debug: debugInfo,
     bulk: {
       reasons,
@@ -768,6 +772,7 @@ export async function packingSlips(shop, admin, batchId, ids = []) {
         addressWarning: ["WARNING", "ERROR"].includes(a?.validationResultSummary) ? a.validationResultSummary : (n?.address?.level ?? null),
         lines: boxLinesOf(s).map((l) => ({ title: l.title, variantTitle: l.variantTitle, qty: l.quantity, sku: l.sku, bin: bins.get(l.variantId) ?? null, from: l.from ?? null, freebie: Boolean(l.freebie) })),
         mergedWith: [...new Set(json(s.mergedLines, []).map((l) => l.fromOrderName))],
+        hazmat: Boolean(s.hazmat),
       };
     }),
   };

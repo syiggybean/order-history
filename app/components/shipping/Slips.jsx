@@ -105,6 +105,11 @@ export function SlipSheet({ s, batch }) {
           </div>
         ))}
       </div>
+      {s.hazmat && (
+        <div className="warn" style={{ fontWeight: 700 }}>
+          ⚠ HAZMAT · Limited Quantity. USPS Ground Advantage only, hazmat label from the pack bench, Limited Quantity mark on the address side.
+        </div>
+      )}
       {s.addressWarning && (
         <div className="warn">⚠ Shopify says this address {s.addressWarning === "ERROR" ? "is likely invalid" : "may be invalid"}. Check before shipping.</div>
       )}

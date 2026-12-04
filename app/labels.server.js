@@ -127,6 +127,7 @@ export async function buyLabel(shop, admin, shipmentId, options = {}, user) {
   if (s.labelId && s.labelStatus === "bought") return { ok: true, id: s.id, orderName: s.orderName, already: true, tracking: json(s.labelTracking, []) };
   if (s.labelStatus === "buying" && s.labelResultId) return finishPurchase(shop, admin, s, user);
   if (!["batched", "packed"].includes(s.state)) throw new ShippingError(`${s.orderName} can't have a label bought now (${s.state}).`);
+  if (s.hazmat) throw new ShippingError(`${s.orderName} holds Limited Quantity hazmat: Shopify Shipping can't sell that label. Buy the hazmat label at the pack bench.`);
   if (s.state === "batched" && !options.beforePacking) throw new ShippingError(`Pack ${s.orderName} first, or buy labels for the whole batch.`);
   const cfg = await labelConfig(shop);
   const pkg = packageFor(s, cfg, options.override);
@@ -307,6 +308,14 @@ async function download(url) {
 export async function labelFile(shop, admin, shipmentId, user) {
   const s = await db.shipment.findFirst({ where: { shop, id: Number(shipmentId) } });
   if (!s?.labelId) throw new ShippingError("This label wasn't bought in the app, so its file isn't available here. Reprint it from the order's Shopify page.");
+  const name = `${s.orderName.replace(/^#/, "")}${s.partCount > 1 ? `-${s.partIndex}` : ""} label`;
+  if (s.labelId.startsWith("stamps:")) {
+    // A hazmat label from Stamps.com: the file is stored in the app
+    const { hazmatLabelFile } = await import("./hazmat.server");
+    const f = await hazmatLabelFile(shop, s);
+    await db.shipment.update({ where: { id: s.id }, data: { labelPrintedAt: new Date() } });
+    return { filename: `${name}.${f.format === "ZPL" ? "zpl" : "pdf"}`, contentType: f.format === "ZPL" ? "text/plain" : "application/pdf", format: f.format, data: f.bytes.toString("base64"), customs: false };
+  }
   const label = await documentsFor(admin, s.labelId);
   const doc = label.shippingDocuments.find((d) => d.documentType === "LABEL") ?? label.shippingDocuments[0];
   if (!doc?.url) throw new ShippingError("Shopify didn't return a label file.");
@@ -330,10 +339,16 @@ export async function batchLabelFile(shop, admin, batchId, user) {
   if (!rows.length) throw new ShippingError("No labels have been bought in the app for this batch yet.");
   const files = [];
   for (const s of rows) {
+    if (s.labelId.startsWith("stamps:")) {
+      const { hazmatLabelFile } = await import("./hazmat.server");
+      files.push(await hazmatLabelFile(shop, s).catch(() => null));
+      continue;
+    }
     const label = await documentsFor(admin, s.labelId);
     const doc = label.shippingDocuments.find((d) => d.documentType === "LABEL");
     if (doc?.url) files.push({ format: doc.format === "ZPL" ? "ZPL" : "PDF", bytes: await download(doc.url) });
   }
+  files.splice(0, files.length, ...files.filter(Boolean));
   await db.shipment.updateMany({ where: { id: { in: rows.map((r) => r.id) } }, data: { labelPrintedAt: new Date() } });
   if (files.every((f) => f.format === "ZPL")) {
     return { filename: `${b.tag} labels.zpl`, contentType: "text/plain", format: "ZPL", count: files.length, data: Buffer.from(files.map((f) => f.bytes.toString("utf8")).join("\n")).toString("base64") };

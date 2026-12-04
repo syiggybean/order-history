@@ -16,7 +16,7 @@
             <img src="{{ offer.image }}" alt="{{ offer.title | escape }}" width="72" height="72" loading="lazy">
           </button>
           <dialog class="ohfb__dialog" onclick="if (event.target === this) this.close()">
-            <img src="{{ offer.image }}" alt="{{ offer.title | escape }}">
+            <img src="{{ offer.image }}" alt="{{ offer.title | escape }}" width="800" height="800" loading="lazy">
             <p class="ohfb__dialog-title">{{ offer.title | escape }}</p>
             <form method="dialog"><button class="ohfb__close" aria-label="Close">×</button></form>
           </dialog>

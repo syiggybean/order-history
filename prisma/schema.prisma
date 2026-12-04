@@ -589,6 +589,7 @@ model Shipment {
   labelPrintedAt DateTime?
   // Bought before the box was packed (it stays on the pack bench until packed)
   labelEarly     Boolean   @default(false)
+  hazmat         Boolean   @default(false) // holds a product tagged as Limited Quantity hazmat
   closedAt           DateTime?
   syncedAt           DateTime  @default(now())
   createdAt          DateTime  @default(now())
@@ -646,6 +647,7 @@ model ShippingSettings {
   // In-app labels: the box used when none was entered, and whether customers get Shopify's shipping email
   labelBoxId        String?
   labelNotify       Boolean   @default(true)
+  hazmatTag         String?   // product tag for Limited Quantity hazmat (default hazmat-ltdqty)
   // Shipping method badges: JSON { cheapest: [words], fastest: [words], buyer: [words] }
   methodRules       String?
   // Bins ↔ Shopify's "Bin location" variant field: last full sync
@@ -1438,6 +1440,28 @@ model PrintPref {
 // ---------------------------------------------------------------------------
 // Stamps.com rate test (Debug): the connected Stamps.com account, and test runs
 // ---------------------------------------------------------------------------
+
+// Labels bought from a carrier account directly (hazmat via Stamps.com): the
+// file is kept here because Shopify doesn't have it
+model CarrierLabel {
+  id            Int      @id @default(autoincrement())
+  shop          String
+  shipmentId    Int
+  provider      String   // stamps
+  status        String   // buying | bought | failed
+  idemKey       String   // the purchase request's Idempotency-Key (a retry reuses it)
+  labelId       String?
+  tracking      String?
+  service       String?
+  cost          Float?
+  format        String?  // PDF | ZPL
+  data          String?  // base64
+  fulfillmentId String?
+  error         String?
+  createdAt     DateTime @default(now())
+  createdBy     String?
+  @@index([shop, shipmentId])
+}
 
 model StampsConnection {
   shop             String    @id

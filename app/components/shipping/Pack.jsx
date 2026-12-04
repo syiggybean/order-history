@@ -6,6 +6,7 @@ import { NOTICE_BG, NOTICE_EDGE, NoticeModal, NoticeTag, ShopAdminContext } from
 import { PackagePanel, packageText } from "./Packages";
 import { BulkLabelsPanel, LabelActions } from "./Labels";
 import { IN_APP_LABELS } from "./features";
+import { HazmatBadge, HazmatPanel } from "./Hazmat";
 import { SlipPrintButton, ThisComputer } from "./Printing";
 import { PackCameraBar, usePackCamera } from "./PackCameraLink";
 import { OrderLink } from "./OrderLink";
@@ -200,6 +201,11 @@ function LabelPanel({ box: b, batchId, label, sandbox, canShip, canPrint, buying
         {L.inApp && canPrint ? (
           <div style={{ marginTop: "8px" }}>
             <LabelActions batchId={batchId} shipmentId={b.id} autoPrintKey={autoPrintKey} />
+            {b.hazmat && (
+              <div style={{ marginTop: "6px", display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
+                <HazmatBadge size="small" /> <LabelActions kind="mark" batchId={batchId} shipmentId={b.id} compact />
+              </div>
+            )}
           </div>
         ) : (
           <div style={{ ...small, marginTop: "6px" }}>Bought on Shopify's page: reprint it from the order in Shopify.</div>
@@ -345,6 +351,8 @@ export function PackStation({ data, boxData, can: canIn, sandbox = false, lock =
   };
   const buyFor = (bx) => {
     if (!bx || sandbox) return;
+    // Limited Quantity hazmat: its label is bought from Stamps.com in the hazmat panel
+    if (bx.hazmat) return;
     if (!IN_APP_LABELS || !can.ship) return openLabel(bx);
     buyF.submit({ intent: "buyLabel", id: String(batch.id), shipmentId: String(bx.id) }, { method: "post" });
   };
@@ -802,6 +810,11 @@ export function PackStation({ data, boxData, can: canIn, sandbox = false, lock =
                           <OrderLink orderId={x.orderId} orderNumber={x.orderNumber} name={x.orderName} />
                           {x.part ? <span style={small}> · {x.part}</span> : null}
                           {x.notice && <div style={{ ...small, color: "#7a3d00", fontWeight: 700 }}>! Read first</div>}
+                          {x.hazmat && (
+                            <div style={{ marginTop: "2px" }}>
+                              <HazmatBadge size="small" />
+                            </div>
+                          )}
                           {x.flags.length > 0 && <div style={{ ...small, color: "#8e1f0b", fontWeight: 700 }}>⚑ {x.flags[0].reason}</div>}
                         </td>
                         <td style={{ ...cell, fontVariantNumeric: "tabular-nums" }}>{x.units}</td>
@@ -874,6 +887,11 @@ export function PackStation({ data, boxData, can: canIn, sandbox = false, lock =
                     </SlipPrintButton>
                   </div>
                   <div style={{ ...small, marginTop: "4px" }}>
+                    {b.hazmat && (
+                      <>
+                        <HazmatBadge />{" "}
+                      </>
+                    )}
                     {b.shippingMethod && (
                       <>
                         <MethodBadge method={b.shippingMethod} />{" "}
@@ -915,7 +933,17 @@ export function PackStation({ data, boxData, can: canIn, sandbox = false, lock =
                       onScan={scanFromPackage}
                     />
                   )}
-                  {(b.state !== "batched" || b.label?.status === "bought") && (
+                  {b.hazmat && !sandbox && b.state === "packed" && b.label?.status !== "bought" ? (
+                    <HazmatPanel
+                      box={b}
+                      batchId={batch.id}
+                      status={data.hazmat}
+                      canShip={can.ship}
+                      canPrint={can.pack || can.ship}
+                      needsPackage={b.pkg?.weight == null}
+                      onBought={(id) => autoPrint && setJustBought({ boxId: id, key: `${id}-${Date.now()}` })}
+                    />
+                  ) : (b.state !== "batched" || b.label?.status === "bought") && (
                     <LabelPanel
                       needsPackage={pkgCfg.step === "required" && b.pkg?.weight == null && b.state !== "shipped"}
                       box={b}

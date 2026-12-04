@@ -453,7 +453,7 @@ export async function loadProductInfo(admin, productIds) {
     const data = await gql(admin, PRODUCT_INFO, { ids: ids.slice(i, i + 100) });
     for (const p of data?.nodes ?? []) {
       if (!p?.id) continue;
-      info[p.id] = { gtTag: (p.tags ?? []).find(isGtTag) ?? null, release: toDay(p.releaseDate?.value) };
+      info[p.id] = { gtTag: (p.tags ?? []).find(isGtTag) ?? null, release: toDay(p.releaseDate?.value), tags: p.tags ?? [] };
     }
   }
   return info;
@@ -593,6 +593,23 @@ export function allocate(shipments, stock, now = new Date(), products = {}, { ah
   return { changes, free };
 }
 
+// Limited Quantity hazmat: the product tag that marks it (Shipping settings)
+export async function saveHazmatTag(shop, tag, user) {
+  const t = String(tag ?? "").trim().slice(0, 60);
+  if (/,/.test(t)) throw new ShippingError("Enter one tag (no commas).");
+  await getShippingSettings(shop);
+  await db.shippingSettings.update({ where: { shop }, data: { hazmatTag: t || null } });
+  await logEvent(shop, { type: "settings", detail: `Hazmat (Limited Quantity) tag: ${t || DEFAULT_HAZMAT_TAG}`, user });
+  return { hazmatTag: t || DEFAULT_HAZMAT_TAG };
+}
+export const DEFAULT_HAZMAT_TAG = "hazmat-ltdqty";
+export const hazmatTagOf = (settings) => String(settings?.hazmatTag ?? "").trim() || DEFAULT_HAZMAT_TAG;
+// The box's lines (merged orders' too) whose product has the tag
+export function hazmatLines(s, products, tag) {
+  const t = String(tag).trim().toLowerCase();
+  return [...linesOf(s), ...json(s.mergedLines, [])].filter((l) => l.productId && (products[l.productId]?.tags ?? []).some((x) => String(x).trim().toLowerCase() === t));
+}
+
 export async function refreshReadiness(shop, admin) {
   const shipments = await db.shipment.findMany({ where: { shop, state: { in: ACTIVE_STATES } } });
   const items = shipments.flatMap((s) => linesOf(s).filter((l) => l.tracked && l.inventoryItemId).map((l) => l.inventoryItemId));
@@ -605,6 +622,14 @@ export async function refreshReadiness(shop, admin) {
   );
   const { readyBeforeReleaseHours } = await getShippingSettings(shop);
   const { changes } = allocate(shipments, stock, new Date(), products, { aheadBatchIds: ahead, earlyHours: readyBeforeReleaseHours ?? 48 });
+  // Limited Quantity hazmat: any item in the box (merged orders' items too) with the hazmat tag
+  const tag = hazmatTagOf(await getShippingSettings(shop));
+  const merged = shipments.flatMap((s) => json(s.mergedLines, []).map((l) => l.productId)).filter((id) => id && !products[id]);
+  if (merged.length) Object.assign(products, await loadProductInfo(admin, merged));
+  for (const s of shipments) {
+    const hazmat = hazmatLines(s, products, tag).length > 0;
+    if (hazmat !== Boolean(s.hazmat)) changes.set(s.id, { ...(changes.get(s.id) ?? {}), hazmat });
+  }
   for (const [id, data] of changes) await db.shipment.update({ where: { id }, data });
   await db.shippingSettings.update({ where: { shop }, data: { lastReadyRunAt: new Date() } });
   return { checked: shipments.length, changed: changes.size, stock };
@@ -794,6 +819,7 @@ const viewShipment = (s) => ({
   otherHold: s.otherHold,
   override: s.overrideAt ? { by: s.overrideBy, at: s.overrideAt.toISOString(), reason: s.overrideReason } : null,
   flag: s.flag,
+  hazmat: Boolean(s.hazmat),
   notice: noticeOf(s),
   packedAt: s.packedAt?.toISOString() ?? null,
   packedBy: s.packedBy,
@@ -1095,6 +1121,7 @@ export async function shippingOverview(shop) {
       packedTag: settings.packedTag,
       labelBoxId: settings.labelBoxId ?? null,
       labelNotify: settings.labelNotify !== false,
+      hazmatTag: hazmatTagOf(settings),
       methodRules: methodRulesOf(settings.methodRules),
     },
   };

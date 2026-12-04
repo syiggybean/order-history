@@ -27,7 +27,9 @@ const btn = (primary) => ({
 // Quick print / View / Download for one box's label, or a whole batch (batch=true).
 // Quick print goes to this packing computer's label printer when it has one (no dialog),
 // otherwise through the browser.
-export function LabelActions({ batchId, shipmentId = null, batch = false, autoPrintKey = null, compact = false }) {
+// kind="mark": the Limited Quantity hazmat mark for the box instead of its label
+export function LabelActions({ batchId, shipmentId = null, batch = false, autoPrintKey = null, compact = false, kind = "label", size = "4x6" }) {
+  const mark = kind === "mark";
   const f = useFetcher();
   const agent = useAgentPrint();
   const target = usePrinterFor("label");
@@ -41,14 +43,17 @@ export function LabelActions({ batchId, shipmentId = null, batch = false, autoPr
     why.current = reason;
     if (purpose === "print" && target && !browser) {
       agent.print(
-        { what: batch ? "labels" : "label", id: String(batchId), ...(shipmentId ? { shipmentId: String(shipmentId) } : {}) },
+        { what: mark ? "hazmark" : batch ? "labels" : "label", id: String(batchId), ...(shipmentId ? { shipmentId: String(shipmentId) } : {}), ...(mark ? { size } : {}) },
         { onFallback: (text) => ask("print", { browser: true, why: text }) },
       );
       return;
     }
     if (purpose === "view") viewer.current = openViewer();
     done.current = purpose;
-    f.submit({ intent: batch ? "batchLabelFile" : "labelFile", id: String(batchId), ...(shipmentId ? { shipmentId: String(shipmentId) } : {}), purpose }, { method: "post" });
+    f.submit(
+      { intent: mark ? "hazmatMarkFile" : batch ? "batchLabelFile" : "labelFile", id: String(batchId), ...(shipmentId ? { shipmentId: String(shipmentId) } : {}), ...(mark ? { size } : {}), purpose },
+      { method: "post" },
+    );
   };
   // Print straight away once (e.g. right after buying)
   const printedFor = useRef(null);
@@ -99,7 +104,7 @@ export function LabelActions({ batchId, shipmentId = null, batch = false, autoPr
         disabled={busy}
         title={target ? `Print on ${target.printer} (${target.station.name})` : whyBrowser ?? "Print with the browser's print dialog"}
       >
-        {busy && (agent.busy || done.current === "print") ? "Printing…" : batch ? "🖨 Print all labels" : "🖨 Quick print"}
+        {busy && (agent.busy || done.current === "print") ? "Printing…" : mark ? "🖨 Print LQ mark" : batch ? "🖨 Print all labels" : "🖨 Quick print"}
       </button>
       <button type="button" style={btn(false)} onClick={() => ask("view")} disabled={busy} title="Open the label, to check it or print with the print dialog">
         View

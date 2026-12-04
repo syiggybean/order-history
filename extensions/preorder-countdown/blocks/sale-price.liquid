@@ -85,7 +85,7 @@
         var offers = d.offers.filter(Boolean);
         var section = box.closest('section, .shopify-section') || document;
         var money = function (cents) {
-          var f = d.format || '${{amount}}';
+          var f = d.format || ('$' + '{' + '{amount}' + '}');
           var n = (cents / 100).toFixed(2);
           var parts = n.split('.');
           var comma = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');

@@ -52,6 +52,7 @@ import { EnterSandboxButton, SandboxBanner, SandboxSettings } from "../component
 import { BatchHeader, BatchList, RemoveBar, SelectionBar } from "../components/shipping/Batches";
 import { PickList } from "../components/shipping/PickList";
 import { PackageSettings } from "../components/shipping/Packages";
+import { HazmatBadge, HazmatSettings } from "../components/shipping/Hazmat";
 import {
   addToBatch,
   assignBatch,
@@ -90,6 +91,7 @@ import {
   runNow,
   saveMethodRules,
   saveShippingSettings,
+  saveHazmatTag,
   saveReadyBeforeRelease,
   shippingOverview,
   startFullRead,
@@ -329,6 +331,10 @@ const NEEDS = {
   // In-app labels: buying needs Ship; printing a bought label, Pack or Ship
   buyLabel: "ship",
   buyLabels: "ship",
+  // Limited Quantity hazmat: its label from Stamps.com, and the LQ mark
+  buyHazmatLabel: "ship",
+  hazmatMarkFile: ["pack", "ship"],
+  hazmatTag: "settings",
   bulkLabelStatus: ["pack", "ship"],
   labelFile: ["pack", "ship"],
   batchLabelFile: ["pack", "ship"],
@@ -549,6 +555,17 @@ const shippingAction = async ({ request }) => {
       return { intent, ok: true, job };
     }
     if (intent === "bulkLabelStatus") return { intent, job: bulkStatus(shop, id) };
+    if (intent === "buyHazmatLabel") {
+      const sid = Number(form.get("shipmentId"));
+      await assertInBatch(shop, id, sid);
+      const { buyHazmatLabel } = await import("../hazmat.server");
+      return { intent, id: sid, ...(await buyHazmatLabel(shop, admin, id, sid, user)) };
+    }
+    if (intent === "hazmatMarkFile") {
+      const sid = Number(form.get("shipmentId"));
+      await assertInBatch(shop, id, sid);
+      return { intent, ok: true, purpose: String(form.get("purpose") ?? "print"), shipmentId: sid, file: await hazmatMarkFile(shop, sid, String(form.get("size") ?? "4x6")) };
+    }
     if (intent === "labelFile") {
       const sid = Number(form.get("shipmentId"));
       await assertInBatch(shop, id, sid);
@@ -585,6 +602,7 @@ const shippingAction = async ({ request }) => {
           user,
         )),
       };
+    if (intent === "hazmatTag") return { intent, ok: true, ...(await saveHazmatTag(shop, form.get("tag"), user)) };
     if (intent === "packageSettings")
       return {
         intent,
@@ -676,14 +694,19 @@ const shippingAction = async ({ request }) => {
 async function printOnStation({ shop, printShop, admin, user, form, id }) {
   const what = String(form.get("what") ?? "");
   const role = what === "slips" ? "slip" : "label";
-  if (!["label", "labels", "slips"].includes(what)) return { error: "Unknown print" };
+  if (!["label", "labels", "slips", "hazmark"].includes(what)) return { error: "Unknown print" };
   if (role === "label" && !["pack", "ship"].some((c) => can(user, "shipping", c))) return denied("shipping", "pack");
   const stationId = Number(form.get("stationId")) || null;
   const ready = await stationReady(printShop, stationId, role);
   if (!ready.ready) return { what, fallback: ready.reason, text: fallbackText(ready) };
   let doc;
   let count = 1;
-  if (what === "label") {
+  if (what === "hazmark") {
+    const sid = Number(form.get("shipmentId"));
+    await assertInBatch(shop, id, sid);
+    const f = await hazmatMarkFile(shop, sid, String(form.get("size") ?? "4x6"));
+    doc = { title: f.filename.replace(/\.\w+$/, ""), format: "PDF", bytes: Buffer.from(f.data, "base64") };
+  } else if (what === "label") {
     const sid = Number(form.get("shipmentId"));
     await assertInBatch(shop, id, sid);
     const f = await labelFile(shop, admin, sid, user);
@@ -710,6 +733,15 @@ async function printOnStation({ shop, printShop, admin, user, form, id }) {
   return { what, count, ...(await queuePrint(printShop, stationId, { ...doc, role, kind: what }, user)) };
 }
 
+// The Limited Quantity mark for one box, as a file
+async function hazmatMarkFile(shop, shipmentId, size) {
+  const { default: db } = await import("../db.server");
+  const s = await db.shipment.findFirst({ where: { shop, id: Number(shipmentId) }, select: { orderName: true } });
+  const { hazmatMarkPdf } = await import("../hazmat.server");
+  const bytes = await hazmatMarkPdf({ size: size === "letter" ? "letter" : "4x6", orderName: s?.orderName ?? null });
+  return { filename: `${String(s?.orderName ?? "").replace(/^#/, "")} LQ mark.pdf`, contentType: "application/pdf", format: "PDF", data: bytes.toString("base64") };
+}
+
 // Picking and packing steps (blocked by a release date still to come, or a higher-priority batch)
 const PICK_INTENTS = new Set(["scan", "setPicked", "finishPicking"]);
 const PACK_INTENTS = new Set(["packScan", "sealBox", "overridePack", "flowPickAll"]);
@@ -717,12 +749,12 @@ const PACK_INTENTS = new Set(["packScan", "sealBox", "overridePack", "flowPickAl
 // Actions on a batch (its id is in "id"): people limited to their assigned batches only get theirs
 const BATCH_INTENTS = new Set([
   "scan", "setPicked", "finishPicking", "reopenPicking", "packScan", "findBox", "overridePack", "unpack", "labelCheck", "savePackage",
-  "buyLabel", "buyLabels", "bulkLabelStatus", "labelFile", "batchLabelFile", "agentPrint",
+  "buyLabel", "buyLabels", "bulkLabelStatus", "labelFile", "batchLabelFile", "agentPrint", "buyHazmatLabel", "hazmatMarkFile",
   "removeFromBatch", "cancelBatch", "renameBatch", "assignBatch", "addToBatch", "setPriority", "sealBox", "pickPhoneLink", "completeBatch", "bulkLabelsOverride",
 ]);
 
 // Busy, local-only actions don't reload the whole page
-const LOCAL = new Set(["bulkLabelsOverride", "findCustomers", "more", "order", "scan", "setPicked", "setBin", "exportBins", "packScan", "findBox", "ackNotice", "recheckOrder", "keepAddress", "labelCheck", "savePackage", "productSuggest", "labelFile", "batchLabelFile", "bulkLabelStatus",
+const LOCAL = new Set(["bulkLabelsOverride", "findCustomers", "more", "order", "scan", "setPicked", "setBin", "exportBins", "packScan", "findBox", "ackNotice", "recheckOrder", "keepAddress", "labelCheck", "savePackage", "productSuggest", "labelFile", "batchLabelFile", "bulkLabelStatus", "hazmatMarkFile",
   "agentPrint", "printJobs", "printStations", "setMyStation", "retryPrint", "testPrint"]);
 export const shouldRevalidate = ({ formData, defaultShouldRevalidate }) =>
   LOCAL.has(formData?.get("intent")) ? false : defaultShouldRevalidate;
@@ -977,6 +1009,11 @@ function ShipmentRow({ s, i, mode, canOutside, canReview, selection }) {
         <Items lines={s.merge?.role === "box" ? [...s.lines, ...s.merge.items] : s.lines} />
       </td>
       <td style={cell}>
+        {s.hazmat && (
+          <div style={{ marginBottom: "4px" }}>
+            <HazmatBadge size="small" />
+          </div>
+        )}
         {s.shippingMethod ? <MethodBadge method={s.shippingMethod} /> : <span style={muted}>—</span>}
         <div style={small}>{[s.province, s.country].filter(Boolean).join(", ")}</div>
       </td>
@@ -1585,6 +1622,8 @@ function SettingsTab({ overview, events, sync: status, canSettings, sandboxOn, p
       <AutoBatchSettings st={st} canSettings={canSettings} />
 
       <PackageSettings st={st} canSettings={canSettings} />
+
+      <HazmatSettings st={st} canSettings={canSettings} />
 
       <MethodRulesSettings rules={st.methodRules} methods={overview?.methods ?? []} canSettings={canSettings} />
 

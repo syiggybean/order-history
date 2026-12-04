@@ -26,6 +26,7 @@ const MAX_SHIPMENTS = 25;
 export const stampsEnv = () => (process.env.STAMPS_ENV === "production" ? "production" : "staging");
 export const stampsEnvLabel = () => ENVS[stampsEnv()].label;
 export const stampsConfigured = () => Boolean(process.env.STAMPS_CLIENT_ID && process.env.STAMPS_CLIENT_SECRET);
+export const stampsApi = () => ENVS[stampsEnv()].api;
 const urls = () => ENVS[stampsEnv()];
 const appUrl = (request) => String(process.env.SHOPIFY_APP_URL || new URL(request.url).origin).replace(/\/+$/, "");
 export const redirectUri = (request) => `${appUrl(request)}/stamps/callback`;
@@ -169,7 +170,7 @@ export async function disconnect(shop) {
 }
 
 // A current access token, and how long getting it took (0 when the saved one was still good)
-async function accessToken(shop) {
+export async function accessToken(shop) {
   const c = await db.stampsConnection.findUnique({ where: { shop } });
   if (!c?.refreshToken || c.env !== stampsEnv()) throw new StampsError("Connect a Stamps.com account first.");
   const saved = unseal(c.accessToken);
@@ -183,7 +184,7 @@ async function accessToken(shop) {
   return { token: data.access_token, ms };
 }
 
-function errorText(data, text) {
+export function errorText(data, text) {
   const m =
     data?.error_description ??
     data?.message ??
