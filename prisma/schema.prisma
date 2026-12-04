@@ -648,6 +648,7 @@ model ShippingSettings {
   labelBoxId        String?
   labelNotify       Boolean   @default(true)
   hazmatTag         String?   // product tag for Limited Quantity hazmat (default hazmat-ltdqty)
+  hazmatGroup       String?   // product category or collection for it too (default Eaux de Parfum; "-" for none)
   // Shipping method badges: JSON { cheapest: [words], fastest: [words], buyer: [words] }
   methodRules       String?
   // Bins ↔ Shopify's "Bin location" variant field: last full sync

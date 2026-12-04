@@ -602,7 +602,7 @@ const shippingAction = async ({ request }) => {
           user,
         )),
       };
-    if (intent === "hazmatTag") return { intent, ok: true, ...(await saveHazmatTag(shop, form.get("tag"), user)) };
+    if (intent === "hazmatTag") return { intent, ok: true, ...(await saveHazmatTag(shop, form.get("tag"), user, form.has("group") ? form.get("group") : undefined)) };
     if (intent === "packageSettings")
       return {
         intent,

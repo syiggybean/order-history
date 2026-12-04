@@ -11,7 +11,7 @@ import { input, pill, small } from "./ui";
 export function HazmatBadge({ size = "normal" }) {
   return (
     <span
-      title="Holds a Limited Quantity hazmat product: USPS Ground Advantage hazmat label from the pack bench, plus the Limited Quantity mark"
+      title="Holds a Limited Quantity hazmat product (e.g. cologne): USPS Ground Advantage hazmat label from the pack bench, plus the Limited Quantity mark"
       style={{ ...pill("#1a1a1a", "#fff"), ...(size === "small" ? { fontSize: "11px" } : {}) }}
     >
       ⚠ HAZMAT · LQ
@@ -87,31 +87,48 @@ export function HazmatPanel({ box: b, batchId, status, canShip, canPrint, needsP
   );
 }
 
-// Shipping settings: which product tag means Limited Quantity hazmat
+// Shipping settings: which products are Limited Quantity hazmat (a category or
+// collection, and/or a tag)
 export function HazmatSettings({ st, canSettings }) {
   const f = useFetcher();
-  const [tag, setTag] = useState(st.hazmatTag ?? "hazmat-ltdqty");
-  useEffect(() => setTag(st.hazmatTag ?? "hazmat-ltdqty"), [st.hazmatTag]);
-  const dirty = tag.trim() !== (st.hazmatTag ?? "hazmat-ltdqty");
+  const initial = () => ({ group: st.hazmatGroup ?? "", tag: st.hazmatTag ?? "hazmat-ltdqty" });
+  const [v, setV] = useState(initial);
+  useEffect(() => setV(initial()), [st.hazmatTag, st.hazmatGroup]);
+  const dirty = v.tag.trim() !== (st.hazmatTag ?? "hazmat-ltdqty") || v.group.trim() !== (st.hazmatGroup ?? "");
   return (
     <s-section heading="Hazmat (Limited Quantity)">
       <s-paragraph>
-        Products with this tag are Limited Quantity hazmat (perfume, nail polish, aerosols…). Boxes holding one are marked HAZMAT, their label is bought from
-        Stamps.com as USPS Ground Advantage hazmat (Shopify can't sell these), and the Limited Quantity mark prints at the pack bench. Boxes are flagged within
-        a few minutes of tagging a product.
+        Products in this category or collection, or with this tag, are Limited Quantity hazmat (colognes and perfumes). Boxes holding one are marked HAZMAT,
+        their label is bought from Stamps.com as USPS Ground Advantage hazmat (Shopify can't sell these), and the Limited Quantity mark prints at the pack bench.
+        Boxes are flagged within a few minutes.
       </s-paragraph>
-      <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginTop: "8px" }}>
-        <label style={{ display: "flex", gap: "6px", alignItems: "center" }}>
-          Product tag
-          <input value={tag} onChange={(e) => setTag(e.target.value)} disabled={!canSettings} style={{ ...input, width: "200px" }} aria-label="Hazmat product tag" />
+      <div style={{ display: "grid", gap: "8px", marginTop: "8px", maxWidth: "520px" }}>
+        <label style={{ display: "grid", gap: "2px" }}>
+          <span>Category or collection</span>
+          <input
+            value={v.group}
+            onChange={(e) => setV((x) => ({ ...x, group: e.target.value }))}
+            disabled={!canSettings}
+            placeholder="None"
+            style={input}
+            aria-label="Hazmat category or collection"
+          />
+          <span style={small}>The exact name of a Shopify product category (any level) or a collection, e.g. Eaux de Parfum. Leave empty for none.</span>
         </label>
-        {canSettings && (
-          <s-button onClick={() => f.submit({ intent: "hazmatTag", tag }, { method: "post" })} {...(f.state !== "idle" ? { loading: true } : {})} {...(!dirty ? { disabled: true } : {})}>
+        <label style={{ display: "grid", gap: "2px" }}>
+          <span>Product tag</span>
+          <input value={v.tag} onChange={(e) => setV((x) => ({ ...x, tag: e.target.value }))} disabled={!canSettings} style={input} aria-label="Hazmat product tag" />
+          <span style={small}>For anything else that's hazmat but not in that category.</span>
+        </label>
+      </div>
+      {canSettings && (
+        <div style={{ display: "flex", gap: "8px", alignItems: "center", marginTop: "10px" }}>
+          <s-button onClick={() => f.submit({ intent: "hazmatTag", tag: v.tag, group: v.group }, { method: "post" })} {...(f.state !== "idle" ? { loading: true } : {})} {...(!dirty ? { disabled: true } : {})}>
             Save
           </s-button>
-        )}
-        {f.state === "idle" && f.data?.intent === "hazmatTag" && (f.data.error ? <span style={{ color: "#b42318" }}>{f.data.error}</span> : !dirty && <span style={{ color: "#1a5e20" }}>Saved</span>)}
-      </div>
+          {f.state === "idle" && f.data?.intent === "hazmatTag" && (f.data.error ? <span style={{ color: "#b42318" }}>{f.data.error}</span> : !dirty && <span style={{ color: "#1a5e20" }}>Saved</span>)}
+        </div>
+      )}
     </s-section>
   );
 }

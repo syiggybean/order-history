@@ -440,6 +440,7 @@ const PRODUCT_INFO = `#graphql
       ... on Product {
         id
         tags
+        category { name fullName }
         releaseDate: metafield(namespace: "app-ibp-book", key: "publication_date") { value }
       }
     }
@@ -453,7 +454,12 @@ export async function loadProductInfo(admin, productIds) {
     const data = await gql(admin, PRODUCT_INFO, { ids: ids.slice(i, i + 100) });
     for (const p of data?.nodes ?? []) {
       if (!p?.id) continue;
-      info[p.id] = { gtTag: (p.tags ?? []).find(isGtTag) ?? null, release: toDay(p.releaseDate?.value), tags: p.tags ?? [] };
+      info[p.id] = {
+        gtTag: (p.tags ?? []).find(isGtTag) ?? null,
+        release: toDay(p.releaseDate?.value),
+        tags: p.tags ?? [],
+        category: p.category ? [p.category.name, ...String(p.category.fullName ?? "").split(">")].map((x) => String(x ?? "").trim()).filter(Boolean) : [],
+      };
     }
   }
   return info;
@@ -594,20 +600,68 @@ export function allocate(shipments, stock, now = new Date(), products = {}, { ah
 }
 
 // Limited Quantity hazmat: the product tag that marks it (Shipping settings)
-export async function saveHazmatTag(shop, tag, user) {
+// (a tag) and/or a product category or collection (e.g. "Eaux de Parfum")
+export async function saveHazmatTag(shop, tag, user, group = undefined) {
   const t = String(tag ?? "").trim().slice(0, 60);
   if (/,/.test(t)) throw new ShippingError("Enter one tag (no commas).");
+  const g = group === undefined ? undefined : String(group ?? "").trim().slice(0, 120);
   await getShippingSettings(shop);
-  await db.shippingSettings.update({ where: { shop }, data: { hazmatTag: t || null } });
-  await logEvent(shop, { type: "settings", detail: `Hazmat (Limited Quantity) tag: ${t || DEFAULT_HAZMAT_TAG}`, user });
-  return { hazmatTag: t || DEFAULT_HAZMAT_TAG };
+  await db.shippingSettings.update({ where: { shop }, data: { hazmatTag: t || null, ...(g === undefined ? {} : { hazmatGroup: g || "-" }) } });
+  const saved = await getShippingSettings(shop);
+  await logEvent(shop, { type: "settings", detail: `Hazmat (Limited Quantity): tag ${hazmatTagOf(saved)}; category or collection ${hazmatGroupOf(saved) ?? "none"}`, user });
+  return { hazmatTag: hazmatTagOf(saved), hazmatGroup: hazmatGroupOf(saved) };
 }
 export const DEFAULT_HAZMAT_TAG = "hazmat-ltdqty";
+export const DEFAULT_HAZMAT_GROUP = "Eaux de Parfum";
 export const hazmatTagOf = (settings) => String(settings?.hazmatTag ?? "").trim() || DEFAULT_HAZMAT_TAG;
-// The box's lines (merged orders' too) whose product has the tag
-export function hazmatLines(s, products, tag) {
-  const t = String(tag).trim().toLowerCase();
-  return [...linesOf(s), ...json(s.mergedLines, [])].filter((l) => l.productId && (products[l.productId]?.tags ?? []).some((x) => String(x).trim().toLowerCase() === t));
+// null: none ("-" saved means switched off)
+export const hazmatGroupOf = (settings) => {
+  const g = String(settings?.hazmatGroup ?? "").trim();
+  if (g === "-") return null;
+  return g || DEFAULT_HAZMAT_GROUP;
+};
+const norm = (x) => String(x ?? "").trim().toLowerCase();
+
+// Products in collections with that title (one lookup per readiness run)
+const COLLECTION_PRODUCTS = `#graphql
+  query HazmatCollections($q: String!, $after: String) {
+    collections(first: 5, query: $q) {
+      nodes {
+        title
+        products(first: 250, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } }
+      }
+    }
+  }`;
+export async function collectionProductIds(admin, title) {
+  const ids = new Set();
+  if (!title) return ids;
+  const q = `title:'${String(title).replace(/'/g, "\\'")}'`;
+  let after = null;
+  for (let page = 0; page < 40; page++) {
+    const nodes = (await gql(admin, COLLECTION_PRODUCTS, { q, after }))?.collections?.nodes ?? [];
+    const match = nodes.filter((c) => norm(c.title) === norm(title));
+    for (const c of match) for (const p of c.products?.nodes ?? []) ids.add(p.id);
+    const more = match.find((c) => c.products?.pageInfo?.hasNextPage);
+    if (!more) break;
+    after = more.products.pageInfo.endCursor;
+  }
+  return ids;
+}
+
+// The box's lines (merged orders' too) that are hazmat: the product has the tag,
+// is in that category (any level of Shopify's product category), or in that collection.
+// rule: a tag string, or { tag, group, inCollection: Set of product ids }
+export function hazmatLines(s, products, rule) {
+  const r = typeof rule === "string" ? { tag: rule } : rule ?? {};
+  const t = norm(r.tag);
+  const g = norm(r.group);
+  const hit = (pid) => {
+    const p = products[pid] ?? {};
+    if (t && (p.tags ?? []).some((x) => norm(x) === t)) return true;
+    if (g && (p.category ?? []).some((x) => norm(x) === g)) return true;
+    return Boolean(r.inCollection?.has(pid));
+  };
+  return [...linesOf(s), ...json(s.mergedLines, [])].filter((l) => l.productId && hit(l.productId));
 }
 
 export async function refreshReadiness(shop, admin) {
@@ -622,12 +676,15 @@ export async function refreshReadiness(shop, admin) {
   );
   const { readyBeforeReleaseHours } = await getShippingSettings(shop);
   const { changes } = allocate(shipments, stock, new Date(), products, { aheadBatchIds: ahead, earlyHours: readyBeforeReleaseHours ?? 48 });
-  // Limited Quantity hazmat: any item in the box (merged orders' items too) with the hazmat tag
-  const tag = hazmatTagOf(await getShippingSettings(shop));
+  // Limited Quantity hazmat: any item in the box (merged orders' items too) with
+  // the hazmat tag, or in the hazmat category or collection
+  const hs = await getShippingSettings(shop);
+  const group = hazmatGroupOf(hs);
+  const rule = { tag: hazmatTagOf(hs), group, inCollection: await collectionProductIds(admin, group).catch(() => new Set()) };
   const merged = shipments.flatMap((s) => json(s.mergedLines, []).map((l) => l.productId)).filter((id) => id && !products[id]);
   if (merged.length) Object.assign(products, await loadProductInfo(admin, merged));
   for (const s of shipments) {
-    const hazmat = hazmatLines(s, products, tag).length > 0;
+    const hazmat = hazmatLines(s, products, rule).length > 0;
     if (hazmat !== Boolean(s.hazmat)) changes.set(s.id, { ...(changes.get(s.id) ?? {}), hazmat });
   }
   for (const [id, data] of changes) await db.shipment.update({ where: { id }, data });
@@ -1122,6 +1179,7 @@ export async function shippingOverview(shop) {
       labelBoxId: settings.labelBoxId ?? null,
       labelNotify: settings.labelNotify !== false,
       hazmatTag: hazmatTagOf(settings),
+      hazmatGroup: hazmatGroupOf(settings),
       methodRules: methodRulesOf(settings.methodRules),
     },
   };
