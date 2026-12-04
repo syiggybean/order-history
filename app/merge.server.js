@@ -73,17 +73,23 @@ const viewForMerge = (s) => ({
   })),
 });
 
-// Groups of open, unbatched orders for the same customer and address, with at
-// least one ready to ship (it can be the main order). Oldest first.
+// Groups of open orders (ready, waiting, or in a batch but not packed yet) for
+// the same customer and address, with at least one ready to ship. Oldest first.
 export async function mergeCandidates(shop, admin, { limit = 60 } = {}) {
+  const replannable = (await db.batch.findMany({ where: { shop, status: { in: REPLAN_BATCH } }, select: { id: true } })).map((b) => b.id);
   const rows = await db.shipment.findMany({
-    where: { shop, state: { in: ["waiting", "ready"] }, batchId: null, mergeGroupId: null, customerId: { not: null } },
+    where: {
+      shop,
+      mergeGroupId: null,
+      customerId: { not: null },
+      OR: [{ state: { in: ["waiting", "ready"] }, batchId: null }, ...(replannable.length ? [{ state: "batched", batchId: { in: replannable } }] : [])],
+    },
     orderBy: [{ orderCreatedAt: "asc" }, { id: "asc" }],
     take: 20000,
   });
   const byCustomer = new Map();
   for (const s of rows) byCustomer.set(s.customerId, [...(byCustomer.get(s.customerId) ?? []), s]);
-  let groups = [...byCustomer.values()].filter((g) => new Set(g.map((s) => s.orderId)).size > 1 && g.some((s) => s.state === "ready"));
+  let groups = [...byCustomer.values()].filter((g) => new Set(g.map((s) => s.orderId)).size > 1 && g.some((s) => s.state === "ready" || s.state === "batched"));
   groups = groups.slice(0, limit);
 
   // Their addresses (needs Shopify's customer data access; without it, by customer only)
@@ -112,7 +118,7 @@ export async function mergeCandidates(shop, admin, { limit = 60 } = {}) {
       byAddress.set(k, x);
     }
     for (const [k, x] of byAddress) {
-      if (new Set(x.shipments.map((s) => s.orderId)).size < 2 || !x.shipments.some((s) => s.state === "ready")) continue;
+      if (new Set(x.shipments.map((s) => s.orderId)).size < 2 || !x.shipments.some((s) => s.state === "ready" || s.state === "batched")) continue;
       out.push({
         customerId: g[0].customerId,
         key: `${g[0].customerId}|${k}`,
@@ -222,6 +228,21 @@ export async function undoMerge(shop, groupId, user) {
 // ---------------------------------------------------------------------------
 
 const PLANNABLE = ["waiting", "ready"];
+// A box in one of these batches, not packed yet, can be re-planned: it comes
+// out of its batch and the new box goes into whichever batch is chosen
+const REPLAN_BATCH = ["open", "picking", "picked", "packing"];
+
+// Shipments' batches: id -> { id, tag, name, status }
+async function batchesOf(rows) {
+  const ids = [...new Set(rows.map((s) => s.batchId).filter(Boolean))];
+  if (!ids.length) return new Map();
+  const bs = await db.batch.findMany({ where: { id: { in: ids } }, select: { id: true, tag: true, name: true, status: true } });
+  return new Map(bs.map((b) => [b.id, b]));
+}
+// Open or ready, or in a batch that hasn't got to packing it
+const plannableIn = (batches) => (s) =>
+  PLANNABLE.includes(s.state) ? !s.batchId : s.state === "batched" && REPLAN_BATCH.includes(batches.get(s.batchId)?.status);
+const batchView = (b) => (b ? { id: b.id, tag: b.tag, name: b.name ?? null, status: b.status } : null);
 
 // Customers by name (or an order number), with their open and recent orders counted
 export async function searchCustomers(shop, q) {
@@ -266,11 +287,13 @@ const planLine = (s, l) => ({
 export async function customerPlan(shop, admin, customerId) {
   const all = await db.shipment.findMany({ where: { shop, customerId: String(customerId) }, orderBy: [{ orderCreatedAt: "asc" }, { id: "asc" }] });
   if (!all.length) return null;
-  const open = all.filter((s) => PLANNABLE.includes(s.state) && !s.batchId);
+  const batchOf = await batchesOf(all);
+  const canPlan = plannableIn(batchOf);
+  const open = all.filter(canPlan);
   const groups = await db.mergeGroup.findMany({ where: { shop, status: "open", mainShipmentId: { in: all.map((s) => s.id) } } });
   const groupOf = new Map(groups.map((g) => [g.id, g]));
-  // Merges whose box is already in a batch (or packed) can't be re-planned here
-  const lockedGroups = new Set(groups.filter((g) => all.find((s) => s.id === g.mainShipmentId && s.batchId)).map((g) => g.id));
+  // Merges whose box is already packed (or its batch is past packing) can't be re-planned here
+  const lockedGroups = new Set(groups.filter((g) => all.find((s) => s.id === g.mainShipmentId && !canPlan(s))).map((g) => g.id));
   const plannable = open.filter((s) => !(s.mergeGroupId && lockedGroups.has(s.mergeGroupId)));
 
   // Addresses, so boxes don't mix two addresses
@@ -297,11 +320,12 @@ export async function customerPlan(shop, admin, customerId) {
       if (!boxOfGroup.has(s.mergeGroupId)) {
         boxOfGroup.set(s.mergeGroupId, boxes.length);
         const g = groupOf.get(s.mergeGroupId);
-        boxes.push({ lines: [], labelShipmentId: g.mainShipmentId, method: g.method ?? null, mergeId: g.id });
+        const main = all.find((x) => x.id === g.mainShipmentId);
+        boxes.push({ lines: [], labelShipmentId: g.mainShipmentId, method: g.method ?? null, mergeId: g.id, batchId: main?.batchId ?? null });
       }
       // The box's own items (not the copies it carries for the others)
       boxes[boxOfGroup.get(s.mergeGroupId)].lines.push(...linesOf(s).map((l) => planLine(s, l)));
-    } else boxes.push({ lines: linesOf(s).map((l) => planLine(s, l)), labelShipmentId: s.id, method: s.shippingMethod ?? null, mergeId: null });
+    } else boxes.push({ lines: linesOf(s).map((l) => planLine(s, l)), labelShipmentId: s.id, method: s.shippingMethod ?? null, mergeId: null, batchId: s.batchId ?? null });
   }
   const orders = new Map();
   for (const s of plannable) {
@@ -317,11 +341,12 @@ export async function customerPlan(shop, admin, customerId) {
       releaseDay: s.releaseDay ?? null,
       shippingMethod: s.shippingMethod,
       otherHold: s.otherHold,
+      batch: batchView(batchOf.get(s.batchId)),
       address: a?.formatted ?? null,
       addressKey: addressesChecked ? addressKey(a) : null,
     });
   }
-  const inWork = all.filter((s) => (["batched", "packed", "labeling"].includes(s.state) || (PLANNABLE.includes(s.state) && s.batchId)) || (s.mergeGroupId && lockedGroups.has(s.mergeGroupId) && !s.batchId));
+  const inWork = all.filter((s) => !plannable.includes(s) && (["batched", "packed", "labeling"].includes(s.state) || (PLANNABLE.includes(s.state) && s.batchId) || (s.mergeGroupId && lockedGroups.has(s.mergeGroupId))));
   const history = all
     .filter((s) => ["shipped", "closed"].includes(s.state))
     .sort((a, b) => b.orderCreatedAt - a.orderCreatedAt)
@@ -334,12 +359,21 @@ export async function customerPlan(shop, admin, customerId) {
     orderCreatedAt: s.orderCreatedAt.toISOString(),
     state: s.state,
     reason: s.waitingReason,
+    batch: batchView(batchOf.get(s.batchId)),
     closedAt: s.closedAt?.toISOString() ?? null,
     items: linesOf(s).map((l) => ({ title: l.title, variantTitle: l.variantTitle, quantity: l.quantity })),
   });
+  // Batches a box can go into: open ones with room, and the ones these orders are in now
+  const { openBatches } = await import("./batches.server");
+  const choices = new Map((await openBatches(shop)).map((b) => [b.id, { id: b.id, tag: b.tag, name: b.name ?? null, status: b.status, room: b.room, repick: Boolean(b.repick) }]));
+  for (const s of plannable) {
+    const b = batchOf.get(s.batchId);
+    if (b && !choices.has(b.id)) choices.set(b.id, { ...batchView(b), room: 0, repick: false });
+  }
   return {
     customerId: String(customerId),
     name: all[0].customerName,
+    batches: [...choices.values()].sort((a, b) => a.id - b.id),
     addressesChecked,
     orders: [...orders.values()],
     boxes,
@@ -373,12 +407,22 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
   const plan = (boxes ?? []).map((b) => ({ ...b, items: (b.items ?? []).filter((i) => Number(i.quantity) > 0) })).filter((b) => b.items.length);
   if (!plan.length) throw new ShippingError("Put the items in at least one box.");
   const ids = [...new Set(plan.flatMap((b) => b.items.map((i) => Number(i.shipmentId))))];
-  const ships = await db.shipment.findMany({ where: { shop, id: { in: ids } } });
+  let ships = await db.shipment.findMany({ where: { shop, id: { in: ids } } });
   if (ships.length !== ids.length) throw new ShippingError("Some of these orders changed. Reload the customer.");
+  const batchOf = await batchesOf(ships);
+  const canPlan = plannableIn(batchOf);
   for (const s of ships) {
     if (s.customerId !== String(customerId)) throw new ShippingError(`${s.orderName} is for a different customer.`);
-    if (!PLANNABLE.includes(s.state) || s.batchId) throw new ShippingError(`${s.orderName} is in a batch or on its way already. Reload the customer.`);
+    if (!canPlan(s)) throw new ShippingError(`${s.orderName} is packed or on its way already. Reload the customer.`);
     if (s.otherHold) throw new ShippingError(`${s.orderName} is on hold in Shopify (${s.otherHold}). Release that hold first.`);
+  }
+  // The batch each box goes into (null: none, it goes back to the Ready list)
+  const wantBatch = plan.map((b) => (b.batchId ? Number(b.batchId) : null));
+  const targets = await db.batch.findMany({ where: { shop, id: { in: [...new Set(wantBatch.filter(Boolean))] } } });
+  for (const [i, bid] of wantBatch.entries()) {
+    if (!bid) continue;
+    const t = targets.find((x) => x.id === bid);
+    if (!t || !REPLAN_BATCH.includes(t.status)) throw new ShippingError(`Box ${i + 1}: that batch has moved on and can't take boxes. Pick another.`);
   }
   // Every item placed once, in full
   for (const s of ships) {
@@ -405,8 +449,58 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
     }
   }
 
+  // Boxes that stay exactly as they are (one whole order, same batch): left alone,
+  // so a box already being picked isn't disturbed
+  const boxOfShip = new Map();
+  for (const [bi, b] of plan.entries()) for (const it of b.items) boxOfShip.set(Number(it.shipmentId), [...new Set([...(boxOfShip.get(Number(it.shipmentId)) ?? []), bi])]);
+  const untouched = new Set();
+  const keptGroups = new Set();
+  for (const [bi, b] of plan.entries()) {
+    const sids = [...new Set(b.items.map((it) => Number(it.shipmentId)))];
+    const rows = sids.map((sid) => ships.find((x) => x.id === sid));
+    if (rows.some((r) => (boxOfShip.get(r.id) ?? []).length !== 1)) continue; // split across boxes
+    if (rows.length === 1) {
+      if (!rows[0].mergeGroupId && (wantBatch[bi] ?? null) === (rows[0].batchId ?? null)) untouched.add(rows[0].id);
+      continue;
+    }
+    // The same merged box as before: same orders, label, method and batch
+    const gid = rows[0].mergeGroupId;
+    if (!gid || rows.some((r) => r.mergeGroupId !== gid)) continue;
+    const g = await db.mergeGroup.findFirst({ where: { shop, id: gid, status: "open" } });
+    const members = await db.shipment.findMany({ where: { shop, mergeGroupId: gid }, select: { id: true } });
+    const main = rows.find((r) => r.id === g?.mainShipmentId);
+    if (
+      g &&
+      main &&
+      members.length === sids.length &&
+      members.every((m) => sids.includes(m.id)) &&
+      Number(b.labelShipmentId) === g.mainShipmentId &&
+      (b.method ?? null) === (g.method ?? null) &&
+      (wantBatch[bi] ?? null) === (main.batchId ?? null)
+    ) {
+      keptGroups.add(gid);
+      for (const r of rows) untouched.add(r.id);
+    }
+  }
+  // Everything else in a batch comes out first; its new box goes in below
+  const { addToBatch, removeFromBatch } = await import("./batches.server");
+  const leaving = new Map();
+  for (const s of ships) if (s.batchId && !untouched.has(s.id)) leaving.set(s.batchId, [...(leaving.get(s.batchId) ?? []), s.id]);
+  // A merge whose box is in a batch: its other orders come out with it
+  for (const s of ships) if (s.mergeGroupId && s.batchId && !untouched.has(s.id)) {
+    const others = await db.shipment.findMany({ where: { shop, mergeGroupId: s.mergeGroupId, batchId: { not: null }, id: { notIn: ids } } });
+    for (const o of others) leaving.set(o.batchId, [...(leaving.get(o.batchId) ?? []), o.id]);
+  }
+  const takenOut = [];
+  for (const [bid, sids] of leaving) {
+    const r = await removeFromBatch(shop, bid, sids, user);
+    if (r.skipped?.length) throw new ShippingError(`Couldn't take ${r.skipped.join(", ")} out of ${batchOf.get(bid)?.tag ?? "its batch"}. Reload the customer.`);
+    takenOut.push(...sids);
+  }
+  if (takenOut.length) ships = await db.shipment.findMany({ where: { shop, id: { in: ids } } });
+
   // Merges being re-planned: undone first (the plan says how they ship now)
-  const oldGroups = [...new Set(ships.map((s) => s.mergeGroupId).filter(Boolean))];
+  const oldGroups = [...new Set(ships.map((s) => s.mergeGroupId).filter((g) => g && !keptGroups.has(g)))];
   for (const gid of oldGroups) {
     const g = await db.mergeGroup.findFirst({ where: { shop, id: gid, status: "open" } });
     if (!g) continue;
@@ -479,7 +573,7 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
     const foIds = sids.map((sid) => foOf.get(`${bi}:${sid}`));
     const rows = await db.shipment.findMany({ where: { shop, fulfillmentOrderId: { in: foIds } } });
     if (rows.length !== foIds.length) throw new ShippingError(`Box ${bi + 1}: Shopify's split didn't come back as expected. Reload the customer and check it.`);
-    if (rows.length < 2) continue;
+    if (rows.length < 2 || sids.every((sid) => untouched.has(sid))) continue;
     const labelFo = b.labelShipmentId ? foOf.get(`${bi}:${Number(b.labelShipmentId)}`) : null;
     const main = rows.find((r) => r.fulfillmentOrderId === labelFo) ?? rows.find((r) => r.state === "ready") ?? rows[0];
     const riders = rows.filter((r) => r.id !== main.id);
@@ -498,6 +592,32 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
     await db.shipment.updateMany({ where: { id: { in: riders.map((r) => r.id) } }, data: { mergeGroupId: g.id, mergedInto: main.orderName } });
     merged.push(`${main.orderName} + ${riders.map((r) => r.orderName).join(", ")}`);
   }
+  // Each changed box into its chosen batch (the label order: a merged box's
+  // other orders stay out of batches, as always)
+  const batched = [];
+  const batchNotes = [];
+  for (const [bi, b] of plan.entries()) {
+    const bid = wantBatch[bi];
+    const sids = [...new Set(b.items.map((i) => Number(i.shipmentId)))];
+    if (!bid || (sids.length === 1 && untouched.has(sids[0]))) continue;
+    const foIds = sids.map((sid) => foOf.get(`${bi}:${sid}`));
+    const rows = await db.shipment.findMany({ where: { shop, fulfillmentOrderId: { in: foIds } } });
+    const main = rows.find((r) => !r.mergedInto) ?? rows[0];
+    const tag = targets.find((t) => t.id === bid)?.tag ?? "the batch";
+    if (!main) continue;
+    if (main.state !== "ready") {
+      batchNotes.push(`Box ${bi + 1} (${main.orderName}) isn't ready, so it's waiting on the Ready list instead of ${tag}`);
+      continue;
+    }
+    try {
+      const r = await addToBatch(shop, { ids: [main.id], target: bid }, user);
+      if (r.added) batched.push({ box: bi + 1, orderName: main.orderName, tag, repick: Boolean(r.batches?.[0]?.repick) });
+      else batchNotes.push(`Box ${bi + 1} (${main.orderName}) couldn't go into ${tag}; it's on the Ready list`);
+    } catch (e) {
+      batchNotes.push(`Box ${bi + 1} (${main.orderName}) is on the Ready list: ${e?.message ?? e}`);
+    }
+  }
+
   await logEvent(shop, {
     orderName: ships[0].orderName,
     type: "boxes_planned",
@@ -505,7 +625,14 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
     user,
   });
   kick(shop, 500);
-  return { boxes: plan.length, splits: notes, merged };
+  return {
+    boxes: plan.length,
+    splits: notes,
+    merged,
+    batched: batched.map((x) => `Box ${x.box} (${x.orderName}) → ${x.tag}${x.repick ? " (back to picking for it)" : ""}`),
+    batchNotes,
+    takenOut: takenOut.length,
+  };
 }
 
 const TRACKING = `#graphql

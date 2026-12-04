@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import db from "./db.server";
 import { methodRulesOf } from "./components/shipping/methods";
-import { unauthenticated } from "./shopify.server";
+import { liveAdmin, unauthenticated } from "./shopify.server";
 import { dayInStore, errorMessage, gql, toDay } from "./preorders.server";
 import { markGiftLines, refreshFreebieLines, returnFreebies } from "./freebies.server";
 
@@ -1472,7 +1472,8 @@ async function work(shop, full, manual) {
     }
   }
   try {
-    const { admin } = await unauthenticated.admin(shop);
+    // A full read can outlast the hour a Shopify token is good for
+    const admin = liveAdmin(shop);
     const s = await getShippingSettings(shop);
     const fullDue = full || !s.lastFullSyncAt || Date.now() - s.lastFullSyncAt.getTime() > 30 * 60 * 1000;
     let read = null;

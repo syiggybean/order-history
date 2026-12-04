@@ -34,3 +34,40 @@ export const unauthenticated = shopify.unauthenticated;
 export const login = shopify.login;
 export const registerWebhooks = shopify.registerWebhooks;
 export const sessionStorage = shopify.sessionStorage;
+
+// An Admin API client for background work that can run longer than an hour.
+// Offline tokens now expire after an hour and are only renewed when a client
+// is fetched, so a long job holding one client starts getting 401s part-way
+// through. This one re-fetches every few minutes (renewing the token when it's
+// close to expiry) and retries once with a fresh client on a 401.
+export function liveAdmin(shop, { everyMs = 4 * 60 * 1000 } = {}) {
+  let client = null;
+  let fetchedAt = 0;
+  let pending = null;
+  const get = (force = false) => {
+    if (!force && client && Date.now() - fetchedAt < everyMs) return Promise.resolve(client);
+    pending ??= unauthenticated
+      .admin(shop)
+      .then(({ admin }) => {
+        client = admin;
+        fetchedAt = Date.now();
+        return admin;
+      })
+      .finally(() => {
+        pending = null;
+      });
+    return pending;
+  };
+  const unauthorized = (e) =>
+    e?.response?.code === 401 || e?.response?.status === 401 || /\b401\b|Unauthorized/i.test(String(e?.message ?? ""));
+  return {
+    graphql: async (query, options) => {
+      try {
+        return await (await get()).graphql(query, options);
+      } catch (e) {
+        if (!unauthorized(e)) throw e;
+        return (await get(true)).graphql(query, options);
+      }
+    },
+  };
+}

@@ -13,8 +13,11 @@ const label = (l) => `${l.title}${l.variantTitle ? ` – ${l.variantTitle}` : ""
 const dayLabel = (day) => new Date(`${day}T12:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric" });
 const linkBtn = { appearance: "none", border: 0, background: "none", padding: 0, font: "inherit", color: "#005bd3", cursor: "pointer" };
 
+const batchName = (b) => (b ? `${b.tag}${b.name ? ` · ${b.name}` : ""}` : "");
+
 function StatePill({ o }) {
   if (!o) return null;
+  if (o.state === "batched") return <span style={pill("#eef3ff", "#1c4a9c")}>In {batchName(o.batch) || "a batch"}</span>;
   if (o.state === "ready") return <span style={pill("#e3f1df", "#1a5e20")}>Ready</span>;
   return (
     <span style={pill("#fff1e3", "#8a4b00")} title={o.waitingReason ?? ""}>
@@ -88,7 +91,8 @@ function CustomerSearch() {
 
 let rowSeq = 0;
 const rowsFrom = (plan) => plan.boxes.flatMap((b, bi) => b.lines.map((l) => ({ ...l, rid: ++rowSeq, box: bi })));
-const metaFrom = (plan) => plan.boxes.map((b) => ({ labelShipmentId: b.labelShipmentId, method: b.method ?? "", sameAddress: false }));
+const metaFrom = (plan) => plan.boxes.map((b) => ({ labelShipmentId: b.labelShipmentId, method: b.method ?? "", sameAddress: false, batchId: b.batchId ?? null }));
+const NEW_META = { labelShipmentId: null, method: "", sameAddress: false, batchId: null };
 
 function Planner({ plan }) {
   const go = useParamSetter();
@@ -104,13 +108,18 @@ function Planner({ plan }) {
 
   const move = (rid, to) => {
     if (to === "new") {
-      setMeta((m) => [...m, { labelShipmentId: null, method: "", sameAddress: false }]);
+      // A new box starts in the batch its first item's order is in
+      const from = orderOf.get(rows.find((r) => r.rid === rid)?.shipmentId);
+      setMeta((m) => [...m, { ...NEW_META, batchId: from?.batch?.id ?? null }]);
       setRows((rs) => rs.map((r) => (r.rid === rid ? { ...r, box: meta.length } : r)));
     } else setRows((rs) => rs.map((r) => (r.rid === rid ? { ...r, box: Number(to) } : r)));
   };
+  // A box's batch (null: not in a batch)
+  const setBatch = (i, v) => setMeta((m) => m.map((x, j) => (j === i ? { ...x, batchId: v ? Number(v) : null } : x)));
   const splitOne = (rid) =>
     setRows((rs) => rs.flatMap((r) => (r.rid === rid && r.quantity > 1 ? [{ ...r, quantity: r.quantity - 1 }, { ...r, rid: ++rowSeq, quantity: 1 }] : [r])));
-  const addBox = () => setMeta((m) => [...m, { labelShipmentId: null, method: "", sameAddress: false }]);
+  const addBox = () => setMeta((m) => [...m, { ...NEW_META }]);
+  const batchOf = useMemo(() => new Map((plan.batches ?? []).map((b) => [b.id, b])), [plan.batches]);
   const reset = () => {
     setRows(rowsFrom(plan));
     setMeta(metaFrom(plan));
@@ -121,12 +130,14 @@ function Planner({ plan }) {
     const items = rows.filter((r) => r.box === i);
     const sids = [...new Set(items.map((r) => r.shipmentId))];
     const orders = sids.map((sid) => orderOf.get(sid)).filter(Boolean);
-    const labelId = sids.includes(m.labelShipmentId) ? m.labelShipmentId : (orders.find((o) => o.state === "ready") ?? orders[0])?.shipmentId ?? null;
+    const labelId = sids.includes(m.labelShipmentId) ? m.labelShipmentId : (orders.find((o) => o.state !== "waiting") ?? orders[0])?.shipmentId ?? null;
     const methods = [...new Set(orders.map((o) => o.shippingMethod).filter(Boolean))];
     const method = m.method && methods.includes(m.method) ? m.method : (orderOf.get(labelId)?.shippingMethod ?? methods[0] ?? "");
-    const waiting = orders.filter((o) => o.state !== "ready");
+    const waiting = orders.filter((o) => o.state === "waiting");
     const addresses = new Set(orders.map((o) => o.addressKey).filter(Boolean));
-    return { i, items, orders, labelId, methods, method, waiting, mixedAddress: addresses.size > 1 && !m.sameAddress, addressDiffers: addresses.size > 1, sameAddress: m.sameAddress };
+    // A new box made from orders in a batch goes back into that batch unless changed
+    const batchId = m.batchId ?? null;
+    return { i, items, orders, labelId, methods, method, waiting, batchId, mixedAddress: addresses.size > 1 && !m.sameAddress, addressDiffers: addresses.size > 1, sameAddress: m.sameAddress };
   });
   const used = boxes.filter((b) => b.items.length);
   // What will change
@@ -143,7 +154,7 @@ function Planner({ plan }) {
         const k = `${r.shipmentId}|${r.id}`;
         sum.set(k, { shipmentId: r.shipmentId, id: r.id, quantity: (sum.get(k)?.quantity ?? 0) + r.quantity });
       }
-      return { items: [...sum.values()], labelShipmentId: b.labelId, method: b.method || null, ...(b.sameAddress && b.addressDiffers ? { sameAddress: true } : {}) };
+      return { items: [...sum.values()], labelShipmentId: b.labelId, method: b.method || null, batchId: b.batchId, ...(b.sameAddress && b.addressDiffers ? { sameAddress: true } : {}) };
     });
     save.submit({ intent: "saveBoxes", customer: plan.customerId, plan: JSON.stringify({ boxes: out }) }, { method: "post" });
   };
@@ -160,7 +171,7 @@ function Planner({ plan }) {
           <h2 style={{ margin: 0, fontSize: "20px" }}>{plan.name ?? "Customer"}</h2>
           <span style={small}>
             {plan.orders.length} open order{plan.orders.length === 1 ? "" : "s"} to plan
-            {plan.inWork.length ? ` · ${plan.inWork.length} already in a batch` : ""}
+            {plan.inWork.length ? ` · ${plan.inWork.length} packed or on the way` : ""}
           </span>
         </div>
         {!plan.addressesChecked && plan.orders.length > 1 && (
@@ -174,8 +185,16 @@ function Planner({ plan }) {
           <div style={{ marginTop: "10px" }} className="sh-rise">
             <s-banner tone="success" heading={`Saved: ${result.boxes} box${result.boxes === 1 ? "" : "es"}`}>
               <s-paragraph>
-                {[result.splits?.length ? `Split in Shopify: ${result.splits.join(", ")}.` : null, result.merged?.length ? `Shipping together: ${result.merged.join("; ")}.` : null].filter(Boolean).join(" ") ||
-                  "No changes needed."}
+                {[
+                  result.splits?.length ? `Split in Shopify: ${result.splits.join(", ")}.` : null,
+                  result.merged?.length ? `Shipping together: ${result.merged.join("; ")}.` : null,
+                  result.batched?.length ? `Into batches: ${result.batched.join("; ")}.` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" ") || "No changes needed."}
+              </s-paragraph>
+              {result.batchNotes?.length > 0 && <s-paragraph>{result.batchNotes.join(". ")}.</s-paragraph>}
+              <s-paragraph>
               </s-paragraph>
             </s-banner>
           </div>
@@ -194,7 +213,8 @@ function Planner({ plan }) {
           <>
             <div style={{ ...small, margin: "12px 0 8px" }}>
               Move items between boxes with the Box menu; Split takes one off to move it on its own. Each box ships as one package; ready or not is up to you (a box
-              waits until everything in it is ready).
+              waits until everything in it is ready). Orders already in a batch can be moved too: choose the batch each box goes into, and the app takes them out of their
+              old batch and puts the new box in.
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(320px, 1fr))", gap: "12px", alignItems: "start" }}>
               {boxes.map((b) =>
@@ -246,7 +266,8 @@ function Planner({ plan }) {
                               <span style={{ fontWeight: 600 }}>{r.quantity} ×</span> {label(r)}
                               <div style={small}>
                                 {o?.orderName}
-                                {o?.state !== "ready" ? ` · ${o?.releaseDay ? `releases ${dayLabel(o.releaseDay)}` : "waiting"}` : ""}
+                                {o?.state === "waiting" ? ` · ${o?.releaseDay ? `releases ${dayLabel(o.releaseDay)}` : "waiting"}` : ""}
+                                {o?.state === "batched" ? ` · now in ${o.batch?.tag ?? "a batch"}` : ""}
                               </div>
                             </span>
                             {r.quantity > 1 && (
@@ -270,6 +291,20 @@ function Planner({ plan }) {
                     </ul>
                     {b.orders.length > 0 && (
                       <div style={{ display: "grid", gap: "6px", marginTop: "10px", paddingTop: "10px", borderTop: "1px solid #eee", fontSize: "13px" }}>
+                        <label style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
+                          Batch
+                          <select value={b.batchId ?? ""} onChange={(e) => setBatch(b.i, e.target.value)} aria-label={`Batch for ${boxName(b.i)}`} style={{ ...input, padding: "3px 6px", maxWidth: "230px" }}>
+                            <option value="">Not in a batch (Ready list)</option>
+                            {(plan.batches ?? []).map((x) => (
+                              <option key={x.id} value={x.id} disabled={!x.room && !b.orders.some((o) => o.batch?.id === x.id)}>
+                                {batchName(x)}
+                                {x.repick ? " (back to picking)" : ""}
+                              </option>
+                            ))}
+                          </select>
+                          {b.batchId && b.waiting.length > 0 && <span style={{ ...small, color: "#8a4b00" }}>waits on the Ready list until it's ready</span>}
+                          {b.batchId && batchOf.get(b.batchId)?.repick && <span style={small}>{batchOf.get(b.batchId).tag} goes back to picking for this box</span>}
+                        </label>
                         {b.orders.length > 1 && (
                           <label style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap" }}>
                             Label on
@@ -354,7 +389,7 @@ function Planner({ plan }) {
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee" }}>{fmtDate(o.orderCreatedAt)}</td>
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee" }}>
                     <StatePill o={o} />
-                    {o.state !== "ready" && o.waitingReason && <div style={small}>{o.waitingReason}</div>}
+                    {o.state === "waiting" && o.waitingReason && <div style={small}>{o.waitingReason}</div>}
                   </td>
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee" }}>{o.shippingMethod ? <MethodBadge method={o.shippingMethod} /> : "—"}</td>
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee", ...small }}>{Array.isArray(o.address) ? o.address.join(", ") : (o.address ?? "")}</td>
@@ -367,8 +402,11 @@ function Planner({ plan }) {
                   </td>
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee" }}>{fmtDate(o.orderCreatedAt)}</td>
                   <td style={{ padding: "8px 10px", borderBottom: "1px solid #eee" }} colSpan={3}>
-                    <span style={pill("#eef3ff", "#1c4a9c")}>{o.state === "packed" || o.state === "labeling" ? "Packed" : "In a batch"}</span>{" "}
-                    <span style={small}>Take it out of its batch to re-plan it. {o.items.map((i) => `${i.quantity} × ${label(i)}`).join(", ")}</span>
+                    <span style={pill("#eef3ff", "#1c4a9c")}>{o.state === "packed" || o.state === "labeling" ? "Packed" : `In ${o.batch?.tag ?? "a batch"}`}</span>{" "}
+                    <span style={small}>
+                      {o.state === "packed" || o.state === "labeling" ? "Already packed, so it ships as it is." : "Its batch is past packing, so it ships as it is."}{" "}
+                      {o.items.map((i) => `${i.quantity} × ${label(i)}`).join(", ")}
+                    </span>
                   </td>
                 </tr>
               ))}
