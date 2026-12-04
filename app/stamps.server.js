@@ -79,6 +79,8 @@ export async function stampsStatus(shop, admin = null) {
   const sameEnv = c.env === stampsEnv();
   return {
     configured: stampsConfigured(),
+    // Which Railway variables the running app doesn't have (names only, never values)
+    missing: ["STAMPS_CLIENT_ID", "STAMPS_CLIENT_SECRET"].filter((k) => !String(process.env[k] ?? "").trim()),
     env: stampsEnv(),
     envLabel: stampsEnvLabel(),
     connected: Boolean(c.refreshToken && sameEnv && unseal(c.refreshToken)),

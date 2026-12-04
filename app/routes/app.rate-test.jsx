@@ -148,6 +148,11 @@ function Connection({ status, redirect }) {
       {!status.configured ? (
         <div style={{ fontSize: "13px", lineHeight: 1.6 }}>
           <div>Not set up yet. To connect:</div>
+          {status.missing?.length > 0 && (
+            <div style={{ color: "#b42318", margin: "4px 0" }}>
+              The running app has no value for {status.missing.map((k) => <code key={k} style={{ marginRight: "6px" }}>{k}</code>)} (checked {new Date().toLocaleTimeString()}).
+            </div>
+          )}
           <ol style={{ margin: "4px 0 0", paddingLeft: "20px" }}>
             <li>In the Stamps.com developer portal, create an app and add this redirect address: <code>{redirect}</code></li>
             <li>
