@@ -47,18 +47,25 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_TIERS = [
-  { id: "bronze", name: "Babybean", threshold: 0, perks: "" },
-  { id: "silver", name: "Momobean", threshold: 250, perks: "" },
-  { id: "gold", name: "Dongobean", threshold: 500, perks: "" },
-  { id: "sobean", name: "Sobean", threshold: 1000, perks: "" },
-  { id: "yiggybean", name: "Yiggybean", threshold: 2500, perks: "" },
+  { id: "bronze", name: "Babybean", threshold: 0, perks: "200 free Yiggybeans welcome bonus with your first order", codePercent: null },
+  { id: "silver", name: "Momobean", threshold: 250, perks: "Everything above + an exclusive one-time 10% off code", codePercent: 10 },
+  { id: "gold", name: "Dangobean", threshold: 500, perks: "Everything above + an exclusive one-time 20% off code", codePercent: 20 },
+  { id: "sobean", name: "Sobean", threshold: 1000, perks: "Everything above + exclusive pre-sale access", codePercent: null },
+  { id: "yiggybean", name: "Yiggybean", threshold: 2500, perks: "Everything above + a gift at the end of the year", codePercent: null },
 ];
+// A tier's code: given once each calendar year to members who reach the tier
+// (or pass it), good for a year
+const TIER_CODE_DAYS = 365;
+const pct = (v) => {
+  const n = Math.round(Number(v));
+  return Number.isFinite(n) && n > 0 && n <= 100 ? n : null;
+};
 // Tier pictures that come with the app (public/loyalty/tiers/<key>.png). A
 // tier uses the one named like it unless another is chosen, or an https link.
-export const TIER_ART = ["babybean", "momobean", "dongobean", "sobean", "yiggybean"];
+export const TIER_ART = ["babybean", "momobean", "dangobean", "sobean", "yiggybean"];
 const appUrl = () => (process.env.SHOPIFY_APP_URL ?? "").replace(/\/$/, "");
 const tierImage = (t) => {
-  const chosen = String(t.image ?? "").trim();
+  const chosen = String(t.image ?? "").trim().replace(/^dongobean$/, "dangobean");
   if (chosen === "none") return { image: "none", imageUrl: null };
   if (/^https:\/\/\S+$/.test(chosen)) return { image: chosen, imageUrl: chosen };
   const key = TIER_ART.includes(chosen) ? chosen : TIER_ART.find((k) => k === String(t.name ?? "").trim().toLowerCase()) ?? null;
@@ -72,16 +79,34 @@ export const DEFAULT_REWARDS = [
   { id: "r10", name: "$10 off", points: 1000, amount: 10, minSubtotal: null },
 ];
 
-export async function getLoyaltySettings(shop) {
-  const st = await db.loyaltySettings.upsert({ where: { shop }, create: { shop }, update: {} });
+export async function getLoyaltySettings(shop, fresh = null) {
+  const st = fresh ?? (await db.loyaltySettings.upsert({ where: { shop }, create: { shop }, update: {} }));
   // The 2027 tiers: a program still on the old Bronze / Silver / Gold moves to
   // the five bean tiers. Silver ($250) and Gold ($500) keep their ids as
-  // Momobean and Dongobean, so sales aimed at them carry on.
+  // Momobean and Dangobean, so sales aimed at them carry on.
   const saved = json(st.tiers, null);
   if (Array.isArray(saved) && saved.map((t) => String(t.name).trim().toLowerCase()).sort().join() === "bronze,gold,silver") {
     const perks = Object.fromEntries(saved.map((t) => [t.id, t.perks ?? ""]));
     const tiers = DEFAULT_TIERS.map((t) => ({ ...t, perks: /bronze|silver|gold/i.test(perks[t.id] ?? "") ? "" : perks[t.id] ?? t.perks }));
     console.log(`[loyalty] ${shop}: tiers moved to ${tiers.map((t) => t.name).join(", ")}`);
+    return db.loyaltySettings.update({ where: { shop }, data: { tiers: JSON.stringify(tiers) } });
+  }
+  // Tier perks and codes: tiers saved before they existed get the standard
+  // ones (perks already written are kept)
+  if (Array.isArray(saved) && saved.length && !saved.some((t) => "codePercent" in t)) {
+    const std = Object.fromEntries(DEFAULT_TIERS.map((t) => [t.id, t]));
+    const tiers = saved.map((t) => ({ ...t, perks: String(t.perks ?? "").trim() || std[t.id]?.perks || "", codePercent: std[t.id]?.codePercent ?? null }));
+    console.log(`[loyalty] ${shop}: tier perks and codes added`);
+    return getLoyaltySettings(shop, await db.loyaltySettings.update({ where: { shop }, data: { tiers: JSON.stringify(tiers) } }));
+  }
+  // "Dongobean" was a typo for Dangobean (tags and sales follow the new name)
+  if (Array.isArray(saved) && saved.some((t) => /^dongobean$/i.test(String(t.name).trim()) || t.image === "dongobean")) {
+    const tiers = saved.map((t) => ({
+      ...t,
+      name: /^dongobean$/i.test(String(t.name).trim()) ? "Dangobean" : t.name,
+      ...(t.image === "dongobean" ? { image: "dangobean" } : {}),
+    }));
+    console.log(`[loyalty] ${shop}: Dongobean renamed Dangobean`);
     return db.loyaltySettings.update({ where: { shop }, data: { tiers: JSON.stringify(tiers) } });
   }
   return st;
@@ -90,7 +115,7 @@ export async function getLoyaltySettings(shop) {
 // The settings in a usable shape (lists parsed, sorted, defaults filled in)
 export function programOf(st) {
   const tiers = (json(st.tiers, null) ?? DEFAULT_TIERS)
-    .map((t) => ({ id: String(t.id), name: String(t.name), threshold: Number(t.threshold) || 0, perks: t.perks ?? "", ...tierImage(t) }))
+    .map((t) => ({ id: String(t.id), name: String(t.name), threshold: Number(t.threshold) || 0, perks: t.perks ?? "", codePercent: pct(t.codePercent), ...tierImage(t) }))
     .sort((a, b) => a.threshold - b.threshold);
   const rewards = (json(st.rewards, null) ?? DEFAULT_REWARDS)
     .map((r) => ({ id: String(r.id), name: String(r.name), points: Math.round(Number(r.points)) || 0, amount: Number(r.amount) || 0, minSubtotal: r.minSubtotal ? Number(r.minSubtotal) : null }))
@@ -140,6 +165,8 @@ export async function saveLoyaltySettings(shop, input, user) {
     name: String(t.name ?? "").trim().slice(0, 40),
     threshold: num(t.threshold, 0, 1000000, "Tier spend"),
     perks: String(t.perks ?? "").trim().slice(0, 200),
+    // % off code for reaching the tier (none: null)
+    codePercent: String(t.codePercent ?? "").trim() === "" ? null : pct(t.codePercent) ?? (() => { throw new LoyaltyError("A tier's code should be 1–100% off, or empty for none."); })(),
     // "" = the picture named like the tier; a built-in key, "none", or an https link
     image: (() => {
       const v = String(t.image ?? "").trim();
@@ -659,6 +686,67 @@ export async function redeem(shop, admin, customerId, rewardId) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Tier codes: reaching a tier with a code (Momobean 10%, Dangobean 20%) gives
+// a one-time code for this customer, once a calendar year. Reaching a higher
+// tier first still gives the codes of the tiers below it. From the open date
+// on (before it, staff can give them to a member to try it out).
+// ---------------------------------------------------------------------------
+
+export async function grantTierCodes(shop, admin, { customerId = null, force = false, limit = 50, now = new Date() } = {}) {
+  const program = await getProgram(shop);
+  const withCode = program.tiers.filter((t) => t.codePercent);
+  if (!withCode.length || (!force && (!program.enabled || !isOpen(program, now)))) return { given: 0 };
+  const year = yearOf(now);
+  const where = { shop, status: "active", ...(customerId ? { customerId: customerKey(customerId) } : { tierSpend: { gte: Math.min(...withCode.map((t) => t.threshold)) } }) };
+  const members = await db.loyaltyMember.findMany({ where });
+  let given = 0;
+  for (const cand of members) {
+    if (given >= limit) return { given, more: true };
+    await withLock(`${shop}|${cand.customerId}`, async () => {
+      const m = await recount(shop, cand.customerId, now);
+      if (!m || m.status !== "active") return;
+      const due = withCode.filter((t) => m.tierSpend >= t.threshold);
+      for (const t of due) {
+        const rewardId = `tier:${t.id}:${year}`;
+        // Given (or cancelled by staff) already this year; a failed one is tried again
+        if (await db.loyaltyRedemption.findFirst({ where: { shop, customerId: m.customerId, rewardId, status: { not: "failed" } } })) continue;
+        const name = `${t.name} ${t.codePercent}% off`;
+        const code = newCode();
+        const expiresAt = new Date(now.getTime() + TIER_CODE_DAYS * 86400000);
+        const red = await db.loyaltyRedemption.create({
+          data: { shop, customerId: m.customerId, rewardId, rewardName: name, points: 0, amount: 0, code, expiresAt },
+        });
+        try {
+          const data = await gql(admin, DISCOUNT_CREATE, {
+            discount: {
+              title: `${program.programName}: ${name} (${year}) for ${m.email ?? `customer ${m.customerId}`}`,
+              code,
+              startsAt: now.toISOString(),
+              endsAt: expiresAt.toISOString(),
+              context: { customers: { add: [customerGid(m.customerId)] } },
+              customerGets: { value: { percentage: t.codePercent / 100 }, items: { all: true } },
+              usageLimit: 1,
+              appliesOncePerCustomer: true,
+              combinesWith: { orderDiscounts: false, productDiscounts: false, shippingDiscounts: true },
+            },
+          });
+          const errs = data?.discountCodeBasicCreate?.userErrors ?? [];
+          const discountId = data?.discountCodeBasicCreate?.codeDiscountNode?.id;
+          if (errs.length || !discountId) throw new Error(errs.map((e) => e.message).join("; ") || "Shopify didn't create the code.");
+          await db.loyaltyRedemption.update({ where: { id: red.id }, data: { discountId } });
+          given++;
+          console.log(`[loyalty] ${shop}: ${name} code for ${m.email ?? m.customerId}`);
+        } catch (e) {
+          await db.loyaltyRedemption.update({ where: { id: red.id }, data: { status: "failed", error: errorMessage(e).slice(0, 300) } });
+          console.error(`[loyalty] ${shop}: ${name} code for ${m.customerId} failed:`, errorMessage(e));
+        }
+      }
+    });
+  }
+  return { given };
+}
+
 // Staff: cancel an unused code and give the points back
 export async function cancelRedemption(shop, admin, redemptionId, user) {
   const red = await db.loyaltyRedemption.findFirst({ where: { shop, id: Number(redemptionId) } });
@@ -670,7 +758,7 @@ export async function cancelRedemption(shop, admin, redemptionId, user) {
     if (errs.length) throw new LoyaltyError(errs.map((e) => e.message).join("; "));
   }
   await db.loyaltyRedemption.update({ where: { id: red.id }, data: { status: "cancelled" } });
-  await award(shop, red.customerId, { points: red.points, kind: "refund_reward", ref: `refund:${red.id}`, note: `${red.code} cancelled`, by: user?.name ?? null });
+  if (red.points > 0) await award(shop, red.customerId, { points: red.points, kind: "refund_reward", ref: `refund:${red.id}`, note: `${red.code} cancelled`, by: user?.name ?? null });
   return recount(shop, red.customerId);
 }
 
@@ -946,7 +1034,8 @@ export function kickTierTags(shop, ms = 3000) {
         const { unauthenticated } = await import("./shopify.server");
         const { admin } = await unauthenticated.admin(shop);
         const r = await syncTierTags(shop, admin);
-        if (r.more) kickTierTags(shop, 5000);
+        const c = await grantTierCodes(shop, admin).catch((e) => (console.error(`[loyalty] ${shop}: tier codes:`, errorMessage(e)), {}));
+        if (r.more || c.more) kickTierTags(shop, 5000);
       } catch (e) {
         console.error(`[loyalty] ${shop}: tier tags:`, errorMessage(e));
       }

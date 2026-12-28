@@ -10,6 +10,7 @@ import {
   addMember,
   adjustPoints,
   adjustSpend,
+  grantTierCodes,
   cancelRedemption,
   ensureCurrency,
   getLoyaltySettings,
@@ -63,7 +64,7 @@ export const loader = async ({ request }) => {
   };
 };
 
-const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", spend: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
+const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", spend: "manage", tierCodes: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
 
 export const action = async ({ request }) => {
   const { admin, session, user } = await getStaff(request);
@@ -91,6 +92,10 @@ export const action = async ({ request }) => {
     if (intent === "adjust") {
       await adjustPoints(shop, customerId, form.get("points"), form.get("note"), user, { set: form.get("mode") === "set" });
       return { intent, ok: true, customerId };
+    }
+    if (intent === "tierCodes") {
+      const r = await grantTierCodes(shop, admin, { customerId, force: true });
+      return { intent, ok: true, customerId, given: r.given };
     }
     if (intent === "spend") {
       await adjustSpend(shop, customerId, form.get("amount"), form.get("note"), user, { set: form.get("mode") === "set" });
@@ -477,6 +482,26 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
               {program.pointsName} and the customer doesn&apos;t see it in their history; it counts for this calendar year only.
             </div>
             {act.data?.ok && (act.data.intent === "adjust" || act.data.intent === "spend") && <div style={{ ...muted, color: "#1a5e20", marginTop: "4px" }}>Saved.</div>}
+            {program.tiers.some((t) => t.codePercent) && (
+              <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginTop: "10px" }}>
+                <s-button
+                  onClick={() => act.submit({ intent: "tierCodes", customerId: m.customerId }, { method: "post" })}
+                  {...(act.state !== "idle" && act.formData?.get("intent") === "tierCodes" ? { loading: true } : {})}
+                >
+                  Give tier codes now
+                </s-button>
+                <span style={muted}>
+                  Makes this year&apos;s codes for the tiers this member has reached, if they don&apos;t have them yet (real Shopify codes). From{" "}
+                  {program.openFrom ?? "the open date"} this happens by itself.
+                </span>
+                {act.data?.intent === "tierCodes" &&
+                  (act.data.error ? (
+                    <span style={{ ...muted, color: "#b42318" }}>{act.data.error}</span>
+                  ) : (
+                    act.data.ok && <span style={{ ...muted, color: "#1a5e20" }}>{act.data.given ? `${act.data.given} code${act.data.given === 1 ? "" : "s"} made; see History.` : "Nothing new to give."}</span>
+                  ))}
+              </div>
+            )}
           </td>
         </tr>
       )}
@@ -508,7 +533,8 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
                   {h.codes.length === 0 && <div style={muted}>None.</div>}
                   {h.codes.map((c) => (
                     <div key={c.id} style={{ padding: "4px 0", borderBottom: "1px solid #eee" }}>
-                      <code style={{ fontWeight: 700 }}>{c.code}</code> · {c.name} · {n(c.points)} {program.pointsName}{" "}
+                      <code style={{ fontWeight: 700 }}>{c.code}</code> · {c.name}
+                      {c.points ? ` · ${n(c.points)} ${program.pointsName}` : ""}{" "}
                       <span style={pill(c.status === "used" ? "#e3f1df" : c.status === "issued" ? "#eef3ff" : "#f1f1f1", "#303030")}>{c.status}</span>
                       <div style={muted}>
                         {fmtDate(c.createdAt)}
@@ -517,7 +543,7 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
                       </div>
                       {canManage && c.status === "issued" && (
                         <s-button variant="tertiary" tone="critical" onClick={() => act.submit({ intent: "cancelCode", customerId: m.customerId, redemptionId: String(c.id) }, { method: "post" })}>
-                          Cancel code and give back the {program.pointsName}
+                          {c.points ? `Cancel code and give back the ${program.pointsName}` : "Cancel code"}
                         </s-button>
                       )}
                     </div>
@@ -769,7 +795,7 @@ function ActivityTab() {
 // ---------------------------------------------------------------------------
 
 // The tier pictures that come with the app (public/loyalty/tiers; same list as loyalty.server's TIER_ART)
-const TIER_ART = ["babybean", "momobean", "dongobean", "sobean", "yiggybean"];
+const TIER_ART = ["babybean", "momobean", "dangobean", "sobean", "yiggybean"];
 
 function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
   return (
@@ -838,7 +864,7 @@ function SettingsTab() {
     pointsName: program.pointsName,
     pointName: program.pointName,
     openFrom: program.openFrom ?? "",
-    tiers: program.tiers.map(({ imageUrl: _u, ...t }) => ({ ...t, threshold: String(t.threshold) })),
+    tiers: program.tiers.map(({ imageUrl: _u, ...t }) => ({ ...t, threshold: String(t.threshold), codePercent: t.codePercent ? String(t.codePercent) : "" })),
     rewards: program.rewards.map((r) => ({ ...r, points: String(r.points), amount: String(r.amount), minSubtotal: r.minSubtotal == null ? "" : String(r.minSubtotal) })),
     socials: program.socials.map((s) => ({ ...s, points: String(s.points) })),
   });
@@ -923,7 +949,9 @@ function SettingsTab() {
       </s-section>
       <s-section heading="Tiers">
         <div style={{ ...muted, marginBottom: "8px" }}>
-          By what the member spent this calendar year (after discounts, before tax and shipping); everyone starts over on January 1. Tiers don't change earning; they're for exclusive sales. Each member's tier is added to their Shopify
+          By what the member spent this calendar year (after discounts, before tax and shipping); everyone starts over on January 1. Tiers don't change earning. A tier with a
+          code gives members who reach it (or pass it) a one-time % off code, once each year and good for a year; it shows under Your codes on their Rewards page.
+          Each member's tier is added to their Shopify
           customer as a tag with the tier's name (e.g. "{f.tiers[f.tiers.length - 1]?.name ?? "Momobean"}"), so a sale can target a customer segment of
           that tag. The first tier is everyone, so it has no tag. One tier must start at {money(0, cur)}.
         </div>
@@ -932,7 +960,7 @@ function SettingsTab() {
           setRows={(tiers) => set({ tiers })}
           disabled={dis}
           addLabel="Add a tier"
-          blank={{ name: "", threshold: "", perks: "", image: "" }}
+          blank={{ name: "", threshold: "", perks: "", image: "", codePercent: "" }}
           cols={[
             {
               key: "image",
@@ -946,7 +974,8 @@ function SettingsTab() {
             },
             { key: "name", placeholder: "Momobean", width: "120px", aria: "Tier name" },
             { key: "threshold", type: "number", width: "90px", label: "from", suffix: cur, aria: "Spend from" },
-            { key: "perks", placeholder: "Shown to members, e.g. Exclusive Momobean sales", width: "280px", aria: "Perks" },
+            { key: "codePercent", type: "number", width: "70px", label: "code", suffix: "% off", aria: "Code % off (empty for none)" },
+            { key: "perks", placeholder: "Shown to members, e.g. Exclusive Momobean sales", width: "320px", aria: "Perks" },
           ]}
         />
       </s-section>

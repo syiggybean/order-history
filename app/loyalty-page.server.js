@@ -107,7 +107,7 @@ export function renderRewardsPage({ mode, view = null, joined = false, joinError
               ? `<span class="ohlp-done">Used${c.usedOn ? ` on ${e(c.usedOn)}` : ""}</span>`
               : c.status === "expired"
                 ? `<span class="ohlp-done">Expired</span>`
-                : `<span class="ohlp-muted">Never expires${c.minSubtotal ? ` · orders over ${e(money(c.minSubtotal, cur))}` : ""}</span>
+                : `<span class="ohlp-muted">${c.expiresAt ? `Use by ${e(new Date(c.expiresAt).toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", month: "short", day: "numeric", year: "numeric" }))}` : "Never expires"}${c.minSubtotal ? ` · orders over ${e(money(c.minSubtotal, cur))}` : ""}</span>
 <button type="button" class="ohlp-btn" data-ohlp-copy="${e(c.code)}">Copy</button>
 <a class="ohlp-btn ohlp-btn--solid" href="/discount/${encodeURIComponent(c.code)}?redirect=%2Fcart">Use now</a>`;
           return `<div class="ohlp-code"><code>${e(c.code)}</code><span>${e(c.name)}</span>${state}</div>`;
