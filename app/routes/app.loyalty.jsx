@@ -9,6 +9,7 @@ import {
   LoyaltyError,
   addMember,
   adjustPoints,
+  adjustSpend,
   cancelRedemption,
   ensureCurrency,
   getLoyaltySettings,
@@ -62,7 +63,7 @@ export const loader = async ({ request }) => {
   };
 };
 
-const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
+const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", spend: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
 
 export const action = async ({ request }) => {
   const { admin, session, user } = await getStaff(request);
@@ -88,7 +89,11 @@ export const action = async ({ request }) => {
       return { intent, ok: true, customerId };
     }
     if (intent === "adjust") {
-      await adjustPoints(shop, customerId, form.get("points"), form.get("note"), user);
+      await adjustPoints(shop, customerId, form.get("points"), form.get("note"), user, { set: form.get("mode") === "set" });
+      return { intent, ok: true, customerId };
+    }
+    if (intent === "spend") {
+      await adjustSpend(shop, customerId, form.get("amount"), form.get("note"), user, { set: form.get("mode") === "set" });
       return { intent, ok: true, customerId };
     }
     if (intent === "birthday") {
@@ -342,6 +347,10 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
   const revalidator = useRevalidator();
   const [points, setPoints] = useState("");
   const [note, setNote] = useState("");
+  const [pointsMode, setPointsMode] = useState("add");
+  const [spend, setSpend] = useState("");
+  const [spendMode, setSpendMode] = useState("set");
+  const [spendNote, setSpendNote] = useState("");
   const [confirmRemove, setConfirmRemove] = useState(false);
   const tier = program.tiers.find((t) => t.id === m.tier) ?? program.tiers[0];
   useEffect(() => {
@@ -349,7 +358,10 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
     if (act.data.intent === "adjust") {
       setPoints("");
       setNote("");
-      setOpen(null);
+    }
+    if (act.data.intent === "spend") {
+      setSpend("");
+      setSpendNote("");
     }
     revalidator.revalidate();
     if (open === "history") hist.submit({ intent: "history", customerId: m.customerId }, { method: "post" });
@@ -371,7 +383,9 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
         </td>
         <td style={cell}>
           <span style={pill("#f1f1f1", "#303030")}>{tier.name}</span>
-          <div style={muted}>{money(m.tierSpend, program.currency)} in 12 mo.</div>
+          <div style={muted}>
+            {money(m.tierSpend, program.currency)} in {new Date().getFullYear()}
+          </div>
         </td>
         <td style={{ ...num, fontWeight: 700 }}>{n(m.points)}</td>
         <td style={num}>{m.pending ? n(m.pending) : "—"}</td>
@@ -410,13 +424,59 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
         <tr>
           <td colSpan={7} style={{ ...cell, background: "#fafafa" }}>
             <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
-              <input type="number" value={points} onChange={(e) => setPoints(e.target.value)} placeholder="e.g. 250 or -100" style={{ ...input, width: "140px" }} aria-label={program.pointsName} />
-              <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Reason (the customer sees this)" style={{ ...input, flex: "1 1 260px", maxWidth: "420px" }} aria-label="Reason" />
-              <s-button variant="primary" onClick={() => act.submit({ intent: "adjust", customerId: m.customerId, points, note }, { method: "post" })} {...(act.state !== "idle" ? { loading: true } : {})}>
+              <strong style={{ width: "130px" }}>{program.pointsName}</strong>
+              <select value={pointsMode} onChange={(e) => setPointsMode(e.target.value)} style={{ ...input, width: "auto" }} aria-label="Add or set">
+                <option value="add">Add or take away</option>
+                <option value="set">Set balance to</option>
+              </select>
+              <input
+                type="number"
+                value={points}
+                onChange={(e) => setPoints(e.target.value)}
+                placeholder={pointsMode === "set" ? `now ${n(m.points)}` : "e.g. 250 or -100"}
+                style={{ ...input, width: "140px" }}
+                aria-label={program.pointsName}
+              />
+              <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Reason (the customer sees this)" style={{ ...input, flex: "1 1 220px", maxWidth: "380px" }} aria-label="Reason" />
+              <s-button
+                variant="primary"
+                onClick={() => act.submit({ intent: "adjust", customerId: m.customerId, points, note, mode: pointsMode }, { method: "post" })}
+                {...(act.state !== "idle" && act.formData?.get("intent") === "adjust" ? { loading: true } : {})}
+              >
                 Save
               </s-button>
-              {act.data?.error && <span style={{ ...muted, color: "#b42318" }}>{act.data.error}</span>}
+              {act.data?.intent === "adjust" && act.data.error && <span style={{ ...muted, color: "#b42318" }}>{act.data.error}</span>}
             </div>
+            <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", marginTop: "8px" }}>
+              <strong style={{ width: "130px" }}>Spend in {new Date().getFullYear()}</strong>
+              <select value={spendMode} onChange={(e) => setSpendMode(e.target.value)} style={{ ...input, width: "auto" }} aria-label="Add or set spend">
+                <option value="set">Set spend to</option>
+                <option value="add">Add or take away</option>
+              </select>
+              <input
+                type="number"
+                step="0.01"
+                value={spend}
+                onChange={(e) => setSpend(e.target.value)}
+                placeholder={spendMode === "set" ? `now ${money(m.tierSpend, program.currency)}` : "e.g. 300 or -50"}
+                style={{ ...input, width: "140px" }}
+                aria-label="Spend"
+              />
+              <input value={spendNote} onChange={(e) => setSpendNote(e.target.value)} placeholder="Note (staff only)" style={{ ...input, flex: "1 1 220px", maxWidth: "380px" }} aria-label="Note" />
+              <s-button
+                variant="primary"
+                onClick={() => act.submit({ intent: "spend", customerId: m.customerId, amount: spend, note: spendNote, mode: spendMode }, { method: "post" })}
+                {...(act.state !== "idle" && act.formData?.get("intent") === "spend" ? { loading: true } : {})}
+              >
+                Save
+              </s-button>
+              {act.data?.intent === "spend" && act.data.error && <span style={{ ...muted, color: "#b42318" }}>{act.data.error}</span>}
+            </div>
+            <div style={{ ...muted, marginTop: "6px" }}>
+              Spend decides the tier ({program.tiers.map((t) => `${t.name} ${t.threshold ? money(t.threshold, program.currency) + "+" : "everyone"}`).join(" · ")}). Changing it gives no{" "}
+              {program.pointsName} and the customer doesn&apos;t see it in their history; it counts for this calendar year only.
+            </div>
+            {act.data?.ok && (act.data.intent === "adjust" || act.data.intent === "spend") && <div style={{ ...muted, color: "#1a5e20", marginTop: "4px" }}>Saved.</div>}
           </td>
         </tr>
       )}
@@ -439,7 +499,7 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
                         {e.status === "void" && <span style={{ ...pill("#f1f1f1", "#616161"), marginLeft: "6px" }}>Void</span>}
                         {e.by && <span style={muted}> · by {e.by}</span>}
                       </span>
-                      {signed(e.points)}
+                      {e.kind === "spend" ? null : signed(e.points)}
                     </div>
                   ))}
                 </div>
@@ -693,7 +753,7 @@ function ActivityTab() {
                     {a.status === "void" && <span style={{ ...pill("#f1f1f1", "#616161"), marginLeft: "6px" }}>Void</span>}
                     {a.by && <span style={muted}> · by {a.by}</span>}
                   </td>
-                  <td style={num}>{signed(a.points)}</td>
+                  <td style={num}>{a.kind === "spend" ? "—" : signed(a.points)}</td>
                 </tr>
               ))}
             </tbody>

@@ -25,12 +25,12 @@ const STYLE = `<style>
 .ohlp-hero .ohlp-card{margin-bottom:0}
 @media(min-width:750px){.ohlp-hero{grid-template-columns:1.2fr 1fr}}
 .ohlp-bal{display:flex;align-items:center;gap:14px}
-.ohlp-bal svg{color:var(--ohlp-accent,#e0245e);width:40px;height:40px}
+.ohlp-bal svg{color:var(--ohlp-accent,#FBACBB);width:40px;height:40px}
 .ohlp-big{font-size:2.6em;font-weight:800;line-height:1}
 .ohlp-muted{opacity:.7;font-size:.9em}
-.ohlp-tier{display:inline-block;padding:3px 12px;border-radius:999px;background:var(--ohlp-accent,#e0245e);color:#fff;font-weight:700;font-size:.85em;letter-spacing:.04em;text-transform:uppercase}
+.ohlp-tier{display:inline-block;padding:3px 12px;border-radius:999px;background:var(--ohlp-accent,#FBACBB);color:#fff;font-weight:700;font-size:.85em;letter-spacing:.04em;text-transform:uppercase}
 .ohlp-bar{height:10px;border-radius:5px;background:rgba(var(--color-foreground,18,18,18),.1);overflow:hidden;margin:10px 0 6px}
-.ohlp-bar>span{display:block;height:100%;background:var(--ohlp-accent,#e0245e)}
+.ohlp-bar>span{display:block;height:100%;background:var(--ohlp-accent,#FBACBB)}
 .ohlp-grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(210px,1fr))}
 .ohlp-reward{border:1px solid rgba(var(--color-foreground,18,18,18),.12);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:6px}
 .ohlp-reward strong{font-size:1.15em}
@@ -51,7 +51,7 @@ const STYLE = `<style>
 .ohlp-plus{color:#1a7f37}.ohlp-minus{opacity:.75}
 .ohlp-pend{font-size:.75em;font-weight:600;padding:1px 8px;border-radius:999px;background:rgba(var(--color-foreground,18,18,18),.08);margin-left:6px}
 .ohlp-msg{font-size:.9em;margin-top:6px}
-.ohlp-new{border:2px solid var(--ohlp-accent,#e0245e);border-radius:12px;padding:14px 16px;margin-bottom:20px}
+.ohlp-new{border:2px solid var(--ohlp-accent,#FBACBB);border-radius:12px;padding:14px 16px;margin-bottom:20px}
 .ohlp-tiers{width:100%;border-collapse:collapse;font-size:.95em}
 .ohlp-tiers td,.ohlp-tiers th{padding:8px 6px;text-align:left;border-top:1px solid rgba(var(--color-foreground,18,18,18),.1)}
 .ohlp-tiers tr.is-me td{font-weight:700}
@@ -59,9 +59,9 @@ const STYLE = `<style>
 .ohlp-me img{width:84px;height:84px;object-fit:contain;flex:none}
 .ohlp-ladder{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:14px}
 .ohlp-rung{text-align:center;display:flex;flex-direction:column;align-items:center;gap:4px}
-.ohlp-rung .ohlp-pic{width:110px;height:110px;border-radius:30px;border:4px solid #f1aebd;display:flex;align-items:center;justify-content:center;padding:10px;background:#fff}
+.ohlp-rung .ohlp-pic{width:110px;height:110px;border-radius:30px;border:4px solid #fde1e7;display:flex;align-items:center;justify-content:center;padding:10px;background:#fff}
 .ohlp-rung .ohlp-pic img{width:100%;height:100%;object-fit:contain}
-.ohlp-rung.is-me .ohlp-pic{border-color:var(--ohlp-accent,#e0245e);box-shadow:0 0 0 4px rgba(224,36,94,.15)}
+.ohlp-rung.is-me .ohlp-pic{border-color:var(--ohlp-accent,#FBACBB);box-shadow:0 0 0 4px rgba(251,172,187,.35)}
 .ohlp-rung strong{text-transform:uppercase;letter-spacing:.05em;margin-top:6px}
 .ohlp select{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid rgba(var(--color-foreground,18,18,18),.3);background:transparent;color:inherit}
 </style>`;

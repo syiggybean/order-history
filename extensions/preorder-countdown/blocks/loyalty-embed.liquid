@@ -28,8 +28,12 @@
       {%- else -%}null{%- endif %}
     }
   </script>
-  <style>
-    :root { --ohlp-accent: {{ block.settings.accent }}; }
+  {%- capture ohlp_accent -%}{{ block.settings.accent | default: '#FBACBB' }}{%- endcapture -%}
+{%- assign ohlp_accent = ohlp_accent | strip | downcase -%}
+{%- comment -%} The old default (a hot pink) becomes the Yiggybean pink {%- endcomment -%}
+{%- if ohlp_accent == '#e0245e' or ohlp_accent == '' -%}{%- assign ohlp_accent = '#fbacbb' -%}{%- endif -%}
+<style>
+    :root { --ohlp-accent: {{ ohlp_accent }}; }
   </style>
 {%- endif -%}
 
@@ -40,7 +44,7 @@
   "javascript": "loyalty.js",
   "stylesheet": "loyalty.css",
   "settings": [
-    { "type": "color", "id": "accent", "label": "Accent color", "default": "#e0245e" },
+    { "type": "color", "id": "accent", "label": "Accent color (Yiggybean pink)", "default": "#FBACBB" },
     { "type": "checkbox", "id": "show_header", "label": "Yiggybeans button next to the account icon (opens the rewards flyout)", "default": true },
     { "type": "checkbox", "id": "replace_smile", "label": "For members, hide Smile.io's rewards button and panel", "default": true, "info": "Members use the Yiggybeans button instead. Customers who aren't members still see Smile.io." },
     { "type": "checkbox", "id": "show_product", "label": "\"Earn X Yiggybeans\" under product prices", "default": true },

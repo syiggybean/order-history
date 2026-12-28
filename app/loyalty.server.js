@@ -235,7 +235,7 @@ export async function recount(shop, customerId, now = new Date()) {
   // (subtotal after discounts, without tax, shipping or gift cards)
   const year = yearOf(now);
   const tierSpend = round2(
-    entries.filter((e) => e.kind === "order" && e.orderedAt && yearOf(e.orderedAt) === year).reduce((n, e) => n + (e.orderSubtotal ?? 0), 0),
+    entries.filter((e) => (e.kind === "order" || e.kind === "spend") && e.orderedAt && yearOf(e.orderedAt) === year).reduce((n, e) => n + (e.orderSubtotal ?? 0), 0),
   );
   const tier = tierFor(tierSpend, program.tiers);
   const updated = await db.loyaltyMember.update({ where: { id: member.id }, data: { points, pending, lifetime, tierSpend, tier: tier.id } });
@@ -345,14 +345,40 @@ async function award(shop, customerId, { points, kind, ref = null, note = null, 
   }
 }
 
-export async function adjustPoints(shop, customerId, points, note, user) {
+// Adds or takes away points, or (set) makes the balance exactly that number
+export async function adjustPoints(shop, customerId, points, note, user, { set = false } = {}) {
   const key = customerKey(customerId);
-  const n = Math.round(Number(points));
-  if (!Number.isFinite(n) || n === 0 || Math.abs(n) > 10000000) throw new LoyaltyError("Enter a number, e.g. 250 or -100.");
+  const raw = String(points ?? "").trim();
+  const want = Math.round(Number(raw));
+  if (raw === "" || !Number.isFinite(want) || Math.abs(want) > 10000000) throw new LoyaltyError(set ? "Enter the balance you want, e.g. 1500." : "Enter a number, e.g. 250 or -100.");
+  if (set && want < 0) throw new LoyaltyError("A balance can't be below 0.");
   const why = String(note ?? "").trim();
   if (!why) throw new LoyaltyError("Add a short reason.");
   if (!(await getMember(shop, key))) throw new LoyaltyError("That customer isn't a member.");
+  const m = set ? await recount(shop, key) : null;
+  const n = set ? want - m.points : want;
+  if (n === 0) throw new LoyaltyError(set ? "The balance is already that." : "Enter a number other than 0.");
   await award(shop, key, { points: n, kind: "adjust", note: why.slice(0, 200), by: user?.name ?? null });
+  return recount(shop, key);
+}
+
+// Changes what counts as spent this year (for the tier), or (set) makes it
+// exactly that amount. Gives no points, and isn't shown to the customer.
+export async function adjustSpend(shop, customerId, amount, note, user, { set = false } = {}) {
+  const key = customerKey(customerId);
+  const raw = String(amount ?? "").replace(/[$,\s]/g, "");
+  const want = round2(Number(raw));
+  if (raw === "" || !Number.isFinite(want) || Math.abs(want) > 10000000) throw new LoyaltyError(set ? "Enter the spend you want, e.g. 600." : "Enter an amount, e.g. 300 or -50.");
+  if (set && want < 0) throw new LoyaltyError("Spend can't be below 0.");
+  if (!(await getMember(shop, key))) throw new LoyaltyError("That customer isn't a member.");
+  const m = await recount(shop, key);
+  const delta = round2(set ? want - m.tierSpend : want);
+  if (delta === 0) throw new LoyaltyError(set ? "Spend is already that." : "Enter an amount other than 0.");
+  if (!set && m.tierSpend + delta < 0) throw new LoyaltyError(`That would take spend below $0 (it's ${m.tierSpend} this year).`);
+  const why = String(note ?? "").trim() || (set ? `Spend set to ${want}` : "Spend adjusted");
+  await db.loyaltyEntry.create({
+    data: { shop, customerId: key, points: 0, kind: "spend", status: "available", availableAt: new Date(), orderSubtotal: delta, orderedAt: new Date(), note: why.slice(0, 200), by: user?.name ?? null },
+  });
   return recount(shop, key);
 }
 
@@ -662,6 +688,7 @@ const KIND_TEXT = {
   refund_reward: (e) => e.note ?? "Reward cancelled and given back",
   adjust: (e) => e.note ?? "Adjustment",
   import: (e) => e.note ?? "Points carried over",
+  spend: (e) => `Spend ${e.orderSubtotal >= 0 ? "+" : "−"}$${Math.abs(e.orderSubtotal ?? 0).toFixed(2)}${e.note ? ` · ${e.note}` : ""}`,
 };
 export const entryText = (e) => (KIND_TEXT[e.kind] ?? (() => e.note ?? e.kind))(e);
 
@@ -670,7 +697,7 @@ export async function memberView(shop, customerId) {
   if (!m || m.status !== "active") return null;
   const program = await getProgram(shop);
   const [entries, codes, socialsDone] = await Promise.all([
-    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, status: { not: "void" } }, orderBy: { createdAt: "desc" }, take: 50 }),
+    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, status: { not: "void" }, kind: { not: "spend" } }, orderBy: { createdAt: "desc" }, take: 50 }),
     db.loyaltyRedemption.findMany({ where: { shop, customerId: m.customerId, status: { in: ["issued", "used"] } }, orderBy: { createdAt: "desc" }, take: 20 }),
     db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, kind: { in: ["social", "join"] } }, select: { ref: true } }),
   ]);
@@ -815,7 +842,7 @@ export async function recentActivity(shop, take = 100) {
   const keys = [...new Set(rows.map((r) => r.customerId))];
   const members = await db.loyaltyMember.findMany({ where: { shop, customerId: { in: keys } }, select: { customerId: true, name: true, email: true } });
   const who = new Map(members.map((m) => [m.customerId, m.name ?? m.email ?? m.customerId]));
-  return rows.map((e) => ({ id: e.id, at: e.createdAt.toISOString(), customerId: e.customerId, who: who.get(e.customerId) ?? e.customerId, text: entryText(e), points: e.points, status: e.status, by: e.by }));
+  return rows.map((e) => ({ id: e.id, at: e.createdAt.toISOString(), customerId: e.customerId, who: who.get(e.customerId) ?? e.customerId, text: entryText(e), points: e.points, status: e.status, by: e.by, kind: e.kind }));
 }
 
 export async function loyaltyStats(shop) {
