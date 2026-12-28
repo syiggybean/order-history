@@ -234,7 +234,18 @@
     // Tier progress
     kids.push(
       h("div", { class: "ohlp-fly__tier" }, [
-        h("div", { class: "ohlp-fly__row" }, [h("strong", { text: d.tier.name + " member" }), d.next ? h("span", { class: "ohlp-fly__muted", text: d.next.name }) : null]),
+        h("div", { class: "ohlp-fly__row" }, [
+          h("span", { class: "ohlp-fly__who" }, [
+            d.tier.image ? h("img", { src: d.tier.image, alt: "", width: "44", height: "44", class: "ohlp-fly__pic" }) : null,
+            h("strong", { text: d.tier.name + " member" }),
+          ]),
+          d.next
+            ? h("span", { class: "ohlp-fly__who ohlp-fly__muted" }, [
+                h("span", { text: d.next.name }),
+                d.next.image ? h("img", { src: d.next.image, alt: "", width: "28", height: "28", class: "ohlp-fly__pic ohlp-fly__pic--next" }) : null,
+              ])
+            : null,
+        ]),
         h("div", { class: "ohlp-fly__bar", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(d.progress * 100)), "aria-label": d.next ? "Progress to " + d.next.name : "Top tier" }, [
           h("span", { style: "width:" + Math.round(d.progress * 100) + "%" }),
         ]),

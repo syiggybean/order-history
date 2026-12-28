@@ -23,6 +23,7 @@ import {
   setBirthday,
   setInvite,
 } from "../loyalty.server";
+import { importStatus, previewImport, startImport } from "../loyalty-import.server";
 
 const TABS = ["members", "activity", "settings"];
 
@@ -61,7 +62,7 @@ export const loader = async ({ request }) => {
   };
 };
 
-const NEEDS = { search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
+const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
 
 export const action = async ({ request }) => {
   const { admin, session, user } = await getStaff(request);
@@ -73,6 +74,9 @@ export const action = async ({ request }) => {
   const shop = session.shop;
   const customerId = String(form.get("customerId") ?? "");
   try {
+    if (intent === "importPreview") return { intent, ok: true, preview: previewImport(String(form.get("csv") ?? ""), form.get("ratio")) };
+    if (intent === "importStart") return { intent, ok: true, job: startImport(shop, admin, String(form.get("csv") ?? ""), form.get("ratio"), user) };
+    if (intent === "importStatus") return { intent, ok: true, job: importStatus(shop) };
     if (intent === "search") return { intent, results: await searchCustomers(shop, admin, form.get("q")) };
     if (intent === "history") return { intent, customerId, ...(await memberHistory(shop, customerId)) };
     if (intent === "add") {
@@ -111,7 +115,7 @@ export const action = async ({ request }) => {
           birthdayBonus: form.get("birthdayBonus"),
           pointsName: form.get("pointsName"),
           pointName: form.get("pointName"),
-          tierTagPrefix: form.get("tierTagPrefix"),
+          openFrom: form.get("openFrom"),
           tiers: form.get("tiers"),
           rewards: form.get("rewards"),
           socials: form.get("socials"),
@@ -532,7 +536,10 @@ function MembersTab() {
       <s-section heading="On your store">
         <s-paragraph>
           Members see their {program.pointsName} on the Rewards page ({rewardsUrl}), plus a badge by the account icon and "Earn X {program.pointsName}" on product pages once the{" "}
-          <strong>Rewards</strong> app embed is on. Nobody else sees any of it, so Smile.io keeps working as it is.
+          <strong>Rewards</strong> app embed is on.{" "}
+          {program.openFrom
+            ? `From ${program.openFrom}, that's every customer who signs in: switch Smile.io off then (the embed's "Replace Smile" option takes over its buttons).`
+            : "Nobody else sees any of it, so Smile.io keeps working as it is."}
         </s-paragraph>
         <div style={{ marginTop: "8px" }}>
           <s-button href={embedUrl} target="_blank">
@@ -540,7 +547,117 @@ function MembersTab() {
           </s-button>
         </div>
       </s-section>
+      {canManage && <SmileImport program={program} />}
     </>
+  );
+}
+
+// Smile.io balances carried over: pick the export, check the totals, import
+function SmileImport({ program }) {
+  const pre = useFetcher();
+  const go = useFetcher();
+  const poll = useFetcher();
+  const [csv, setCsv] = useState("");
+  const [fileName, setFileName] = useState("");
+  const [ratio, setRatio] = useState("1");
+  const job = (poll.data?.intent === "importStatus" ? poll.data.job : null) ?? (go.data?.intent === "importStart" ? go.data.job : null);
+  const running = job?.state === "running";
+  // Progress while it runs (and the last result on opening the page)
+  useEffect(() => {
+    poll.submit({ intent: "importStatus" }, { method: "post" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!running) return;
+    const t = setTimeout(() => poll.submit({ intent: "importStatus" }, { method: "post" }), 2000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running, poll.data, go.data]);
+  const p = pre.data?.intent === "importPreview" ? pre.data : null;
+  const fmt = (n) => Number(n ?? 0).toLocaleString();
+  const unmatchedCsv = () => {
+    const rows = ["email,points", ...(job?.unmatched ?? []).map((u) => `${u.email},${u.points}`)].join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([rows], { type: "text/csv" }));
+    a.download = "smile-not-in-shopify.csv";
+    a.click();
+  };
+  return (
+    <s-section heading="Carry over Smile.io balances">
+      <s-paragraph>
+        In Smile.io, go to Customers → Filter and export and include Points balance (and Date of birth, to bring birthdays over too). Choose that file here. Each
+        customer with points becomes a member with one &quot;Smile.io balance carried over&quot; entry. Running it again with a newer export sets that entry to
+        the new balance, so nothing is counted twice. Best done when Smile.io is switched off{program.openFrom ? ` (on ${program.openFrom})` : ""}, so balances are
+        final and members don't see two programs at once.
+      </s-paragraph>
+      <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap", marginTop: "10px" }}>
+        <input
+          type="file"
+          accept=".csv,text/csv"
+          aria-label="Smile.io export"
+          disabled={running}
+          onChange={async (e) => {
+            const f = e.target.files?.[0];
+            setFileName(f?.name ?? "");
+            setCsv(f ? await f.text() : "");
+          }}
+        />
+        <label style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+          1 Smile.io point =
+          <input value={ratio} onChange={(e) => setRatio(e.target.value)} disabled={running} style={{ ...input, width: "70px" }} aria-label="Yiggybeans per Smile.io point" />
+          {program.pointsName}
+        </label>
+        <s-button disabled={!csv || running} onClick={() => pre.submit({ intent: "importPreview", csv, ratio }, { method: "post" })} {...(pre.state !== "idle" ? { loading: true } : {})}>
+          Check the file
+        </s-button>
+      </div>
+      {pre.data?.intent === "importPreview" && pre.data.error && <div style={{ color: "#b42318", marginTop: "8px" }}>{pre.data.error}</div>}
+      {p?.preview && (
+        <div style={{ marginTop: "10px", padding: "10px 12px", border: "1px solid #e3e3e3", borderRadius: "10px", background: "#fafafa" }}>
+          <div>
+            <strong>{fileName}</strong>: {fmt(p.preview.customers)} customers, {fmt(p.preview.withPoints)} with points. {fmt(p.preview.smilePoints)} Smile.io points become{" "}
+            <strong>
+              {fmt(p.preview.yiggybeans)} {program.pointsName}
+            </strong>
+            {p.preview.birthdays ? `, plus ${fmt(p.preview.birthdays)} birthdays` : ""}.{p.preview.skipped ? ` ${fmt(p.preview.skipped)} rows had no email or points and are skipped.` : ""}
+          </div>
+          {p.preview.sample.length > 0 && (
+            <div style={{ ...muted, marginTop: "4px" }}>For example: {p.preview.sample.map((x) => `${x.email} ${fmt(x.points)} → ${fmt(x.yiggybeans)}`).join(" · ")}</div>
+          )}
+          <div style={{ marginTop: "8px" }}>
+            <s-button variant="primary" disabled={running} onClick={() => go.submit({ intent: "importStart", csv, ratio }, { method: "post" })} {...(go.state !== "idle" ? { loading: true } : {})}>
+              Import {fmt(p.preview.withPoints)} balances
+            </s-button>
+          </div>
+        </div>
+      )}
+      {go.data?.intent === "importStart" && go.data.error && <div style={{ color: "#b42318", marginTop: "8px" }}>{go.data.error}</div>}
+      {job && (
+        <div style={{ marginTop: "10px", fontSize: "13px" }}>
+          {running ? (
+            <div>
+              {job.step}… {fmt(job.done)} of {fmt(job.total)}
+            </div>
+          ) : job.state === "failed" ? (
+            <div style={{ color: "#b42318" }}>The import stopped: {job.error}. Running it again is safe.</div>
+          ) : (
+            <div style={{ color: "#1a5e20" }}>
+              Imported{job.finishedAt ? ` ${new Date(job.finishedAt).toLocaleString()}` : ""}: {fmt(job.added)} new balances, {fmt(job.updated)} updated, {fmt(job.unchanged)} already
+              right; {fmt(job.yiggybeans)} {program.pointsName} in all.{job.birthdays ? ` ${fmt(job.birthdays)} birthdays added.` : ""}
+              {job.removed ? ` ${fmt(job.removed)} removed members left out.` : ""}
+            </div>
+          )}
+          {!running && job.unmatched?.length > 0 && (
+            <div style={{ marginTop: "4px" }}>
+              {fmt(job.unmatched.length)} customers with points aren&apos;t in Shopify under that email (guest checkouts, changed emails).{" "}
+              <s-button variant="tertiary" onClick={unmatchedCsv}>
+                Download the list
+              </s-button>
+            </div>
+          )}
+        </div>
+      )}
+    </s-section>
   );
 }
 
@@ -591,6 +708,9 @@ function ActivityTab() {
 // Settings
 // ---------------------------------------------------------------------------
 
+// The tier pictures that come with the app (public/loyalty/tiers; same list as loyalty.server's TIER_ART)
+const TIER_ART = ["babybean", "momobean", "dongobean", "sobean", "yiggybean"];
+
 function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
   return (
     <div>
@@ -599,6 +719,22 @@ function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
           {cols.map((c) => (
             <label key={c.key} style={{ display: "inline-flex", gap: "4px", alignItems: "center" }}>
               {c.label && <span style={muted}>{c.label}</span>}
+              {c.preview?.(r)}
+              {c.options ? (
+                <select
+                  value={r[c.key] ?? ""}
+                  disabled={disabled}
+                  onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, [c.key]: e.target.value } : x)))}
+                  style={{ ...input, width: c.width ?? "140px" }}
+                  aria-label={c.aria ?? c.label ?? c.key}
+                >
+                  {c.options.map(([v, l]) => (
+                    <option key={v} value={v}>
+                      {l}
+                    </option>
+                  ))}
+                </select>
+              ) : (
               <input
                 value={r[c.key] ?? ""}
                 type={c.type ?? "text"}
@@ -609,6 +745,7 @@ function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
                 style={{ ...input, width: c.width ?? "100px" }}
                 aria-label={c.aria ?? c.label ?? c.key}
               />
+              )}
               {c.suffix && <span style={muted}>{c.suffix}</span>}
             </label>
           ))}
@@ -640,8 +777,8 @@ function SettingsTab() {
     birthdayBonus: String(program.birthdayBonus),
     pointsName: program.pointsName,
     pointName: program.pointName,
-    tierTagPrefix: program.tierTagPrefix,
-    tiers: program.tiers.map((t) => ({ ...t, threshold: String(t.threshold) })),
+    openFrom: program.openFrom ?? "",
+    tiers: program.tiers.map(({ imageUrl: _u, ...t }) => ({ ...t, threshold: String(t.threshold) })),
     rewards: program.rewards.map((r) => ({ ...r, points: String(r.points), amount: String(r.amount), minSubtotal: r.minSubtotal == null ? "" : String(r.minSubtotal) })),
     socials: program.socials.map((s) => ({ ...s, points: String(s.points) })),
   });
@@ -675,6 +812,15 @@ function SettingsTab() {
           <input value={f.pointsName} disabled={dis} onChange={(e) => set({ pointsName: e.target.value })} style={{ ...input, width: "140px" }} aria-label="Plural" />
           <span style={muted}>one:</span>
           <input value={f.pointName} disabled={dis} onChange={(e) => set({ pointName: e.target.value })} style={{ ...input, width: "140px" }} aria-label="Singular" />
+        </label>
+        <label style={row}>
+          Every customer is a member from
+          <input type="date" value={f.openFrom} disabled={dis} onChange={(e) => set({ openFrom: e.target.value })} style={{ ...input, width: "160px" }} aria-label="Open to everyone from" />
+          <span style={muted}>
+            {f.openFrom
+              ? "From then, customers join automatically at their first order or when they visit signed in; the joining bonus comes with their first order. Members removed here stay out."
+              : "Empty: invite-only (staff add members, or the private join link)."}
+          </span>
         </label>
       </s-section>
       <s-section heading="Earning">
@@ -715,26 +861,32 @@ function SettingsTab() {
           ]}
         />
       </s-section>
-      <s-section heading="VIP tiers">
+      <s-section heading="Tiers">
         <div style={{ ...muted, marginBottom: "8px" }}>
-          By what the member spent in the last 12 months. Tiers don't change earning; they're for exclusive sales. Each member's tier is added to their Shopify
-          customer as a tag (e.g. "{(f.tierTagPrefix ?? "") + (f.tiers[f.tiers.length - 1]?.name ?? "Gold")}"), so a sale can target a customer segment of
-          that tag. One tier must start at {money(0, cur)}.
-          <div style={{ marginTop: "6px" }}>
-            Tag starts with
-            <input value={f.tierTagPrefix} disabled={dis} onChange={(e) => set({ tierTagPrefix: e.target.value })} style={{ ...input, width: "90px", margin: "0 6px" }} aria-label="Tag prefix" />
-          </div>
+          By what the member spent this calendar year (after discounts, before tax and shipping); everyone starts over on January 1. Tiers don't change earning; they're for exclusive sales. Each member's tier is added to their Shopify
+          customer as a tag with the tier's name (e.g. "{f.tiers[f.tiers.length - 1]?.name ?? "Momobean"}"), so a sale can target a customer segment of
+          that tag. The first tier is everyone, so it has no tag. One tier must start at {money(0, cur)}.
         </div>
         <ListEditor
           rows={f.tiers}
           setRows={(tiers) => set({ tiers })}
           disabled={dis}
           addLabel="Add a tier"
-          blank={{ name: "", threshold: "", perks: "" }}
+          blank={{ name: "", threshold: "", perks: "", image: "" }}
           cols={[
-            { key: "name", placeholder: "Gold", width: "120px", aria: "Tier name" },
+            {
+              key: "image",
+              width: "150px",
+              aria: "Tier picture",
+              options: [["", "Picture: by name"], ...TIER_ART.map((k) => [k, k[0].toUpperCase() + k.slice(1)]), ["none", "No picture"]],
+              preview: (r) => {
+                const key = TIER_ART.includes(r.image) ? r.image : r.image === "none" ? null : TIER_ART.find((k) => k === String(r.name ?? "").trim().toLowerCase());
+                return key ? <img src={`/loyalty/tiers/${key}.png`} alt="" width="40" height="40" style={{ objectFit: "contain" }} /> : <span style={{ width: "40px" }} />;
+              },
+            },
+            { key: "name", placeholder: "Momobean", width: "120px", aria: "Tier name" },
             { key: "threshold", type: "number", width: "90px", label: "from", suffix: cur, aria: "Spend from" },
-            { key: "perks", placeholder: "Shown to members, e.g. Exclusive Gold sales", width: "280px", aria: "Perks" },
+            { key: "perks", placeholder: "Shown to members, e.g. Exclusive Momobean sales", width: "280px", aria: "Perks" },
           ]}
         />
       </s-section>
@@ -773,7 +925,7 @@ function SettingsTab() {
                     birthdayBonus: f.birthdayBonus,
                     pointsName: f.pointsName,
                     pointName: f.pointName,
-                    tierTagPrefix: f.tierTagPrefix,
+                    openFrom: f.openFrom,
                     tiers: JSON.stringify(f.tiers),
                     rewards: JSON.stringify(f.rewards),
                     socials: JSON.stringify(f.socials),

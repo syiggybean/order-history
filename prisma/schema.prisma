@@ -927,6 +927,9 @@ model LoyaltySettings {
   inviteEnabled  Boolean   @default(false)
   inviteMax      Int?
   inviteUses     Int       @default(0)
+  // Every customer is a member from this day ("YYYY-MM-DD", store time; "-" =
+  // invite-only). Unset means the 2027 launch day.
+  openFrom       String?
   currency       String?
   updatedAt      DateTime  @default(now()) @updatedAt
 }

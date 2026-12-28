@@ -801,6 +801,16 @@ function Composer({ ticket, signature }) {
         setDragging(false);
         addFiles(e.dataTransfer.files);
       }}
+      // A pasted screenshot goes with the reply as an attachment: pasted into the
+      // text it would become a huge inline image that email can't carry
+      onPaste={(e) => {
+        if (mode !== "reply") return;
+        const pics = [...(e.clipboardData?.files ?? [])].filter((x) => /^image\//.test(x.type));
+        if (!pics.length) return;
+        e.preventDefault();
+        const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+        addFiles(pics.map((x, i) => new File([x], `screenshot-${stamp}${pics.length > 1 ? `-${i + 1}` : ""}.${(x.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: x.type })));
+      }}
       style={{
         border: `1px ${dragging ? "dashed" : "solid"} ${dragging ? "#005bd3" : mode === "note" ? "#ecd58f" : "#c9c9c9"}`,
         background: dragging ? "#f0f6ff" : mode === "note" ? "#fffbea" : "#fff",
@@ -855,7 +865,7 @@ function Composer({ ticket, signature }) {
             </button>
             {!files.length && (
               <span style={{ fontSize: "12px", color: "#616161" }}>
-                or drop them here. Return labels, photos, PDFs; up to {ATTACH_MAX_FILES} files, {fileSize(ATTACH_MAX_BYTES)} in all.
+                or drop or paste them here. Return labels, photos, screenshots, PDFs; up to {ATTACH_MAX_FILES} files, {fileSize(ATTACH_MAX_BYTES)} in all.
               </span>
             )}
             {files.map((file, i) => (

@@ -3,8 +3,11 @@ import db from "./db.server";
 import { dayInStore, errorMessage, gql } from "./preorders.server";
 
 // ---------------------------------------------------------------------------
-// Loyalty program. Invite-only: only members added by staff (or through the
-// private join link) earn, see or spend points; everyone else sees nothing.
+// Loyalty program. From the open date (Jan 1, 2027 by default) every customer
+// is a member: enrolled automatically at their first order or when they visit
+// signed in, with the joining bonus on their first order. Before it (or with
+// the date cleared) it's invite-only: only members added by staff or through
+// the private join link earn, see or spend points.
 //
 // Points live in a ledger (LoyaltyEntry). The member row keeps totals for
 // quick reads; recount() rebuilds them from the ledger after every change.
@@ -15,9 +18,11 @@ import { dayInStore, errorMessage, gql } from "./preorders.server";
 //   - Bonuses: joining, birthday (once a year), following on social (once each).
 //   - Rewards: points for a one-time Shopify discount code that only this
 //     customer can use.
-//   - VIP tiers: by spend in the last 12 months. Tiers don't change earning;
-//     each member's tier goes on their Shopify customer record as a tag
-//     ("VIP Gold"), so tier-only sales can target a customer segment.
+//   - VIP tiers: by spend this calendar year (store time), from January 1.
+//     Everyone starts the year in the first tier. Tiers don't change earning;
+//     each member's tier goes on their Shopify customer record as a tag (the
+//     tier's name, e.g. "Momobean"; none for the first tier, which is
+//     everyone), so tier-only sales can target a customer segment.
 //   - Points are called Yiggybeans (setting).
 // ---------------------------------------------------------------------------
 
@@ -42,23 +47,50 @@ const round2 = (n) => Math.round(n * 100) / 100;
 // ---------------------------------------------------------------------------
 
 export const DEFAULT_TIERS = [
-  { id: "bronze", name: "Bronze", threshold: 0, perks: "" },
-  { id: "silver", name: "Silver", threshold: 250, perks: "Exclusive Silver sales" },
-  { id: "gold", name: "Gold", threshold: 500, perks: "Exclusive Gold sales" },
+  { id: "bronze", name: "Babybean", threshold: 0, perks: "" },
+  { id: "silver", name: "Momobean", threshold: 250, perks: "" },
+  { id: "gold", name: "Dongobean", threshold: 500, perks: "" },
+  { id: "sobean", name: "Sobean", threshold: 1000, perks: "" },
+  { id: "yiggybean", name: "Yiggybean", threshold: 2500, perks: "" },
 ];
+// Tier pictures that come with the app (public/loyalty/tiers/<key>.png). A
+// tier uses the one named like it unless another is chosen, or an https link.
+export const TIER_ART = ["babybean", "momobean", "dongobean", "sobean", "yiggybean"];
+const appUrl = () => (process.env.SHOPIFY_APP_URL ?? "").replace(/\/$/, "");
+const tierImage = (t) => {
+  const chosen = String(t.image ?? "").trim();
+  if (chosen === "none") return { image: "none", imageUrl: null };
+  if (/^https:\/\/\S+$/.test(chosen)) return { image: chosen, imageUrl: chosen };
+  const key = TIER_ART.includes(chosen) ? chosen : TIER_ART.find((k) => k === String(t.name ?? "").trim().toLowerCase()) ?? null;
+  return { image: TIER_ART.includes(chosen) ? chosen : "", imageUrl: key ? `${appUrl()}/loyalty/tiers/${key}.png` : null };
+};
+
+// Every customer is a member from this day unless the setting says otherwise
+export const DEFAULT_OPEN_FROM = "2027-01-01";
 export const DEFAULT_REWARDS = [
   { id: "r1", name: "$1 off", points: 100, amount: 1, minSubtotal: null },
   { id: "r10", name: "$10 off", points: 1000, amount: 10, minSubtotal: null },
 ];
 
 export async function getLoyaltySettings(shop) {
-  return db.loyaltySettings.upsert({ where: { shop }, create: { shop }, update: {} });
+  const st = await db.loyaltySettings.upsert({ where: { shop }, create: { shop }, update: {} });
+  // The 2027 tiers: a program still on the old Bronze / Silver / Gold moves to
+  // the five bean tiers. Silver ($250) and Gold ($500) keep their ids as
+  // Momobean and Dongobean, so sales aimed at them carry on.
+  const saved = json(st.tiers, null);
+  if (Array.isArray(saved) && saved.map((t) => String(t.name).trim().toLowerCase()).sort().join() === "bronze,gold,silver") {
+    const perks = Object.fromEntries(saved.map((t) => [t.id, t.perks ?? ""]));
+    const tiers = DEFAULT_TIERS.map((t) => ({ ...t, perks: /bronze|silver|gold/i.test(perks[t.id] ?? "") ? "" : perks[t.id] ?? t.perks }));
+    console.log(`[loyalty] ${shop}: tiers moved to ${tiers.map((t) => t.name).join(", ")}`);
+    return db.loyaltySettings.update({ where: { shop }, data: { tiers: JSON.stringify(tiers) } });
+  }
+  return st;
 }
 
 // The settings in a usable shape (lists parsed, sorted, defaults filled in)
 export function programOf(st) {
   const tiers = (json(st.tiers, null) ?? DEFAULT_TIERS)
-    .map((t) => ({ id: String(t.id), name: String(t.name), threshold: Number(t.threshold) || 0, perks: t.perks ?? "" }))
+    .map((t) => ({ id: String(t.id), name: String(t.name), threshold: Number(t.threshold) || 0, perks: t.perks ?? "", ...tierImage(t) }))
     .sort((a, b) => a.threshold - b.threshold);
   const rewards = (json(st.rewards, null) ?? DEFAULT_REWARDS)
     .map((r) => ({ id: String(r.id), name: String(r.name), points: Math.round(Number(r.points)) || 0, amount: Number(r.amount) || 0, minSubtotal: r.minSubtotal ? Number(r.minSubtotal) : null }))
@@ -79,7 +111,8 @@ export function programOf(st) {
     rewards,
     pointsName: st.pointsName || "Yiggybeans",
     pointName: st.pointName || "Yiggybean",
-    tierTagPrefix: st.tierTagPrefix ?? "VIP ",
+    // "YYYY-MM-DD" from which every customer is a member; null: invite-only
+    openFrom: st.openFrom === "-" ? null : /^\d{4}-\d{2}-\d{2}$/.test(st.openFrom ?? "") ? st.openFrom : DEFAULT_OPEN_FROM,
     currency: st.currency || "USD",
   };
 }
@@ -107,6 +140,11 @@ export async function saveLoyaltySettings(shop, input, user) {
     name: String(t.name ?? "").trim().slice(0, 40),
     threshold: num(t.threshold, 0, 1000000, "Tier spend"),
     perks: String(t.perks ?? "").trim().slice(0, 200),
+    // "" = the picture named like the tier; a built-in key, "none", or an https link
+    image: (() => {
+      const v = String(t.image ?? "").trim();
+      return TIER_ART.includes(v) || v === "none" || /^https:\/\/\S{1,500}$/.test(v) ? v : "";
+    })(),
   }));
   if (!tiers.length) throw new LoyaltyError("Keep at least one tier.");
   if (tiers.some((t) => !t.name)) throw new LoyaltyError("Every tier needs a name.");
@@ -135,7 +173,9 @@ export async function saveLoyaltySettings(shop, input, user) {
     birthdayBonus: Math.round(num(input.birthdayBonus, 0, 1000000, "Birthday bonus")),
     pointsName: String(input.pointsName ?? "").trim().slice(0, 30) || "Yiggybeans",
     pointName: String(input.pointName ?? "").trim().slice(0, 30) || "Yiggybean",
-    tierTagPrefix: input.tierTagPrefix === undefined ? undefined : String(input.tierTagPrefix).replace(/,/g, "").slice(0, 30),
+    ...(input.openFrom === undefined
+      ? {}
+      : { openFrom: /^\d{4}-\d{2}-\d{2}$/.test(String(input.openFrom ?? "").trim()) ? String(input.openFrom).trim() : "-" }),
     tiers: JSON.stringify(tiers),
     rewards: JSON.stringify(rewards),
     socials: JSON.stringify(socials),
@@ -178,7 +218,8 @@ export function tierFor(spend, tiers) {
   return t;
 }
 
-const YEAR_MS = 365 * 86400000;
+// The calendar year (in the store's time zone) an order counts towards
+const yearOf = (date) => dayInStore(date).slice(0, 4);
 
 // Rebuilds a member's balance, pending points, lifetime points and tier from the ledger
 export async function recount(shop, customerId, now = new Date()) {
@@ -190,10 +231,11 @@ export async function recount(shop, customerId, now = new Date()) {
   const points = entries.filter((e) => e.status === "available").reduce((n, e) => n + e.points, 0);
   const pending = entries.filter((e) => e.status === "pending").reduce((n, e) => n + e.points, 0);
   const lifetime = entries.filter((e) => e.status === "available" && e.points > 0 && e.kind !== "refund_reward").reduce((n, e) => n + e.points, 0);
-  // Spend in the last 12 months: orders that still count
-  const since = new Date(now.getTime() - YEAR_MS);
+  // Spend this calendar year: orders placed this year that still count
+  // (subtotal after discounts, without tax, shipping or gift cards)
+  const year = yearOf(now);
   const tierSpend = round2(
-    entries.filter((e) => e.kind === "order" && e.orderedAt && e.orderedAt >= since).reduce((n, e) => n + (e.orderSubtotal ?? 0), 0),
+    entries.filter((e) => e.kind === "order" && e.orderedAt && yearOf(e.orderedAt) === year).reduce((n, e) => n + (e.orderSubtotal ?? 0), 0),
   );
   const tier = tierFor(tierSpend, program.tiers);
   const updated = await db.loyaltyMember.update({ where: { id: member.id }, data: { points, pending, lifetime, tierSpend, tier: tier.id } });
@@ -244,6 +286,44 @@ export async function addMember(shop, admin, customerId, { via = "admin", user =
   if (program.joinBonus > 0) await award(shop, key, { points: program.joinBonus, kind: "join", ref: "join", note: "Welcome bonus" });
   await recount(shop, key);
   return { member: await getMember(shop, key), added: !existing || existing.status !== "active" };
+}
+
+// Open to everyone: is the program open on this day (or for an order placed then)?
+export const isOpen = (program, when = new Date()) => Boolean(program.openFrom && dayInStore(when) >= program.openFrom);
+
+// Midnight at the start of a store day ("YYYY-MM-DD"), as a Date
+function storeMidnight(day) {
+  const guess = new Date(`${day}T08:00:00Z`); // midnight in Pacific standard time
+  for (const h of [8, 7, 9, 6, 10]) {
+    const d = new Date(`${day}T${String(h).padStart(2, "0")}:00:00Z`);
+    if (dayInStore(d) === day && dayInStore(new Date(d.getTime() - 1)) !== day) return d;
+  }
+  return guess;
+}
+
+// Every customer is a member once the program is open: enrolls them (no
+// bonus here: that comes with their first order). Staff-removed members stay
+// out. Returns the active member or null.
+export async function autoEnroll(shop, customerId, details = {}, program = null) {
+  const key = customerKey(customerId);
+  if (!key) return null;
+  program ??= await getProgram(shop);
+  if (!program.enabled || !isOpen(program)) return null;
+  const clean = Object.fromEntries(Object.entries(details).filter(([, v]) => v));
+  const existing = await db.loyaltyMember.findUnique({ where: { shop_customerId: { shop, customerId: key } } });
+  if (existing) {
+    if (existing.status !== "active") return null;
+    // Fill in a name or email it didn't have yet
+    const fill = Object.fromEntries(Object.entries(clean).filter(([k]) => !existing[k]));
+    return Object.keys(fill).length ? db.loyaltyMember.update({ where: { id: existing.id }, data: fill }) : existing;
+  }
+  try {
+    // Joined from the open date, so every order since then counts
+    await db.loyaltyMember.create({ data: { shop, customerId: key, via: "auto", joinedAt: storeMidnight(program.openFrom), ...clean } });
+  } catch (e) {
+    if (e?.code !== "P2002") throw e; // enrolled at the same moment elsewhere
+  }
+  return recount(shop, key);
 }
 
 export async function removeMember(shop, customerId, user) {
@@ -334,13 +414,27 @@ export async function syncLoyaltyOrder(shop, order) {
       data: { status: "used", usedAt: new Date(), orderId, orderName: order.name ?? null },
     });
   }
+  const program = await getProgram(shop);
+  const orderedAt = new Date(order.created_at ?? order.processed_at ?? Date.now());
+  // Open to everyone: an order placed since the open date enrolls its customer
+  if (isOpen(program, orderedAt)) {
+    const c = order.customer ?? {};
+    await autoEnroll(
+      shop,
+      key,
+      {
+        email: (c.email ?? order.email ?? null)?.toLowerCase() ?? null,
+        firstName: c.first_name ?? null,
+        name: [c.first_name, c.last_name].filter(Boolean).join(" ") || null,
+      },
+      program,
+    );
+  }
   const member = await db.loyaltyMember.findUnique({ where: { shop_customerId: { shop, customerId: key } } });
   const base = await db.loyaltyEntry.findFirst({ where: { shop, customerId: key, kind: "order", orderId } });
-  const orderedAt = new Date(order.created_at ?? order.processed_at ?? Date.now());
   // Only orders placed while a member earn
   if (!base && (!member || member.status !== "active" || orderedAt < member.joinedAt)) return null;
 
-  const program = await getProgram(shop);
   const { subtotal, points } = orderEarning(order, program.rate);
   const ready = program.earnOn === "paid" ? isPaid(order) : isShipped(order);
 
@@ -358,6 +452,10 @@ export async function syncLoyaltyOrder(shop, order) {
         where: { id: entry.id },
         data: { orderId, orderName: order.name ?? null, orderSubtotal: subtotal, orderedAt },
       });
+      // Enrolled automatically: the joining bonus comes with their first order (once)
+      if (member.via === "auto" && program.joinBonus > 0) {
+        await award(shop, key, { points: program.joinBonus, kind: "join", ref: "join", note: "Welcome bonus (first order)" });
+      }
     }
   } else {
     const adjustments = await db.loyaltyEntry.findMany({ where: { shop, customerId: key, kind: "order_adjust", orderId, status: { not: "void" } } });
@@ -563,6 +661,7 @@ const KIND_TEXT = {
   redeem: (e) => `Redeemed: ${e.note ?? "reward"}`,
   refund_reward: (e) => e.note ?? "Reward cancelled and given back",
   adjust: (e) => e.note ?? "Adjustment",
+  import: (e) => e.note ?? "Points carried over",
 };
 export const entryText = (e) => (KIND_TEXT[e.kind] ?? (() => e.note ?? e.kind))(e);
 
@@ -573,7 +672,7 @@ export async function memberView(shop, customerId) {
   const [entries, codes, socialsDone] = await Promise.all([
     db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, status: { not: "void" } }, orderBy: { createdAt: "desc" }, take: 50 }),
     db.loyaltyRedemption.findMany({ where: { shop, customerId: m.customerId, status: { in: ["issued", "used"] } }, orderBy: { createdAt: "desc" }, take: 20 }),
-    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, kind: "social" }, select: { ref: true } }),
+    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, kind: { in: ["social", "join"] } }, select: { ref: true } }),
   ]);
   const tier = program.tiers.find((t) => t.id === m.tier) ?? program.tiers[0];
   const next = program.tiers.find((t) => t.threshold > m.tierSpend) ?? null;
@@ -589,6 +688,8 @@ export async function memberView(shop, customerId) {
       lifetime: m.lifetime,
       birthday: m.birthday,
       tierSpend: m.tierSpend,
+      // The joining bonus: given, or still to come with their first order
+      joinBonusDone: done.has("join"),
     },
     tier,
     next: next ? { ...next, toGo: round2(next.threshold - m.tierSpend) } : null,
@@ -610,6 +711,7 @@ export async function memberView(shop, customerId) {
 export async function memberPanel(shop, customerId) {
   const program = await getProgram(shop);
   if (!program.enabled) return { member: false };
+  await autoEnroll(shop, customerId, {}, program);
   const view = await memberView(shop, customerId);
   if (!view) return { member: false };
   const { member, tier, next } = view;
@@ -622,8 +724,8 @@ export async function memberPanel(shop, customerId) {
     firstName: member.firstName ?? null,
     points: member.points,
     pending: member.pending,
-    tier: { name: tier.name, perks: tier.perks || null },
-    next: next ? { name: next.name, toGo: next.toGo, perks: next.perks || null } : null,
+    tier: { name: tier.name, perks: tier.perks || null, image: tier.imageUrl ?? null },
+    next: next ? { name: next.name, toGo: next.toGo, perks: next.perks || null, image: next.imageUrl ?? null } : null,
     // Share of the way from this tier's threshold to the next one's
     progress: next && span > 0 ? Math.max(0, Math.min(1, (member.tierSpend - tier.threshold) / span)) : 1,
     rewards: program.rewards.map((r) => ({ id: r.id, name: r.name, points: r.points, amount: r.amount, minSubtotal: r.minSubtotal ?? null })),
@@ -633,10 +735,11 @@ export async function memberPanel(shop, customerId) {
 
 // The small payload for the header badge and "earn X points" line
 export async function memberBadge(shop, customerId) {
-  const m = await getMember(shop, customerId);
-  if (!m) return { member: false };
   const program = await getProgram(shop);
   if (!program.enabled) return { member: false };
+  // Open to everyone: a signed-in customer's first visit enrolls them
+  const m = (await getMember(shop, customerId)) ?? (await autoEnroll(shop, customerId, {}, program));
+  if (!m || m.status !== "active") return { member: false };
   const tier = program.tiers.find((t) => t.id === m.tier) ?? program.tiers[0];
   return { member: true, points: m.points, pending: m.pending, tier: tier.name, rate: program.rate, programName: program.programName, pointsName: program.pointsName, pointName: program.pointName };
 }
@@ -735,11 +838,12 @@ export async function loyaltyStats(shop) {
 }
 
 // ---------------------------------------------------------------------------
-// Tier tags on customers ("VIP Gold"): for tier-only sales, make a customer
-// segment "customer_tags CONTAINS 'VIP Gold'" and a discount for that segment.
+// Tier tags on customers ("Momobean"): for tier-only sales, make a customer
+// segment "customer_tags CONTAINS 'Momobean'" and a discount for that segment.
 // ---------------------------------------------------------------------------
 
-export const tierTagOf = (program, tier) => (tier ? `${program.tierTagPrefix}${tier.name}`.trim() : null);
+// The tier's name; the first tier (everyone) has none
+export const tierTagOf = (program, tier) => (tier && tier.id !== program.tiers[0]?.id ? String(tier.name).trim() || null : null);
 
 const TAGS_ADD = `#graphql
   mutation LoyaltyTagsAdd($id: ID!, $tags: [String!]!) {
@@ -833,7 +937,7 @@ async function birthdayRun() {
   const day = dayInStore(new Date());
   for (const { shop } of shops) {
     await checkBirthdays(shop).catch((e) => console.error(`[loyalty] ${shop} birthdays:`, errorMessage(e)));
-    // Once a day: tiers move as orders pass the 12-month mark
+    // Once a day: tiers start over on January 1 (and catch any change missed)
     if (lastRecount.get(shop) !== day) {
       lastRecount.set(shop, day);
       const members = await db.loyaltyMember.findMany({ where: { shop, status: "active" }, select: { customerId: true } });

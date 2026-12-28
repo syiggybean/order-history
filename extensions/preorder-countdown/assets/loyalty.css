@@ -20,7 +20,10 @@ html.ohlp-fly-open{overflow:hidden}
 .ohlp-fly__balance{display:flex;flex-direction:column;align-items:flex-start;gap:2px}
 .ohlp-fly__points{font-size:34px;font-weight:800;line-height:1.1;color:var(--ohlp-accent,#e0245e)}
 .ohlp-fly__tier{padding:12px;border:1px solid #ececec;border-radius:10px;display:flex;flex-direction:column;gap:6px}
-.ohlp-fly__row{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.ohlp-fly__row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.ohlp-fly__who{display:inline-flex;align-items:center;gap:8px}
+.ohlp-fly__pic{width:44px;height:44px;object-fit:contain;flex:none}
+.ohlp-fly__pic--next{width:28px;height:28px;opacity:.85}
 .ohlp-fly__bar{height:8px;border-radius:999px;background:#f0f0f0;overflow:hidden}
 .ohlp-fly__bar span{display:block;height:100%;border-radius:999px;background:var(--ohlp-accent,#e0245e)}
 .ohlp-fly__tier p{margin:0}

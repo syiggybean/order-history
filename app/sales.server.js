@@ -7,15 +7,15 @@
 //                time; everyone else from the end time (before the start, nobody)
 //
 // Audience: everyone, or only loyalty members of chosen tiers ("secret sales").
-// Members are recognised at checkout by their tier tag (e.g. "VIP Gold"), which
+// Members are recognised at checkout by their tier tag (e.g. "Momobean"), which
 // Loyalty keeps on the customer. A member has to be signed in.
 //
 // How it reaches Shopify
 //   items / order  a Shopify automatic discount (Shopify's own kind, so it works
 //                  on any plan) with the sale's start and end times; Shopify
 //                  starts and stops it. Members-only sales are limited to a
-//                  customer segment per tier ("MonkeyBean: VIP Gold" = customers
-//                  tagged VIP Gold), made the first time it's needed.
+//                  customer segment per tier ("MonkeyBean: Momobean" = customers
+//                  tagged Momobean), made the first time it's needed.
 //   earlyAccess    a checkout rule (the "early-access" function, turned on once
 //                  under Settings → Checkout → Checkout rules) that reads each
 //                  product's oh_sales.early_access metafield. MonkeyBean sets
@@ -82,7 +82,7 @@ export function ratesOf(sale) {
 // only for everyone.
 function tagsFor(sale, program) {
   const ids = sale.kind === "earlyAccess" ? (sale.audience === "tiers" ? json(sale.tiers, []) : []) : ratesOf(sale).map((r) => r.col);
-  return program.tiers.filter((t) => ids.includes(t.id)).map((t) => tierTagOf(program, t));
+  return program.tiers.filter((t) => ids.includes(t.id)).map((t) => tierTagOf(program, t)).filter(Boolean);
 }
 const forEveryone = (sale) => sale.kind !== "earlyAccess" && ratesOf(sale).some((r) => r.col === "everyone");
 
@@ -126,7 +126,8 @@ export async function listSales(shop) {
   const [rows, program] = await Promise.all([db.sale.findMany({ where: { shop }, orderBy: { startsAt: "desc" } }), getProgram(shop)]);
   return {
     sales: rows.map((s) => view(s, program)),
-    tiers: program.tiers.map((t) => ({ id: t.id, name: t.name, tag: tierTagOf(program, t) })),
+    // The first tier is everyone (no tag): a sale for it is a sale for Everyone
+    tiers: program.tiers.map((t) => ({ id: t.id, name: t.name, tag: tierTagOf(program, t) })).filter((t) => t.tag),
   };
 }
 
@@ -301,8 +302,8 @@ async function deleteDiscount(admin, id) {
   }
 }
 
-// A customer segment per loyalty tier ("MonkeyBean: VIP Gold" = customers
-// tagged VIP Gold; Loyalty keeps the tags up to date). Made once, then reused.
+// A customer segment per loyalty tier ("MonkeyBean: Momobean" = customers
+// tagged Momobean; Loyalty keeps the tags up to date). Made once, then reused.
 const segmentName = (tag) => `MonkeyBean: ${tag}`;
 const segmentQuery = (tag) => `customer_tags CONTAINS '${tag.replace(/'/g, "\\'")}'`;
 async function segmentFor(admin, tag) {
@@ -589,7 +590,7 @@ export async function offersFor(shop, program) {
       if (r.col === "everyone") keyOf.set(r.col, "*");
       else {
         const tier = program.tiers.find((t) => t.id === r.col);
-        if (tier) keyOf.set(r.col, tierTagOf(program, tier));
+        if (tier) keyOf.set(r.col, tierTagOf(program, tier) ?? "*");
       }
     }
     const ratesMap = (values) => {

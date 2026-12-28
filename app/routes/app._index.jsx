@@ -95,7 +95,7 @@ const TOOLS = [
     title: "Loyalty",
     feature: "loyalty",
     description:
-      "Invite-only Yiggybeans: 5 per $1 spent plus bonuses, spent on discount codes that never expire. VIP tiers unlock exclusive sales. Runs alongside Smile.io while you test it.",
+      "Yiggybeans: 5 per $1 spent plus bonuses, spent on discount codes that never expire. Every customer is a member from Jan 1, 2027; tiers by spend this year unlock exclusive sales.",
     href: "/app/loyalty",
     action: "Open loyalty",
     status: "live",

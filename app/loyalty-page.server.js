@@ -55,6 +55,14 @@ const STYLE = `<style>
 .ohlp-tiers{width:100%;border-collapse:collapse;font-size:.95em}
 .ohlp-tiers td,.ohlp-tiers th{padding:8px 6px;text-align:left;border-top:1px solid rgba(var(--color-foreground,18,18,18),.1)}
 .ohlp-tiers tr.is-me td{font-weight:700}
+.ohlp-me{display:flex;gap:14px;align-items:center}
+.ohlp-me img{width:84px;height:84px;object-fit:contain;flex:none}
+.ohlp-ladder{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));margin-bottom:14px}
+.ohlp-rung{text-align:center;display:flex;flex-direction:column;align-items:center;gap:4px}
+.ohlp-rung .ohlp-pic{width:110px;height:110px;border-radius:30px;border:4px solid #f1aebd;display:flex;align-items:center;justify-content:center;padding:10px;background:#fff}
+.ohlp-rung .ohlp-pic img{width:100%;height:100%;object-fit:contain}
+.ohlp-rung.is-me .ohlp-pic{border-color:var(--ohlp-accent,#e0245e);box-shadow:0 0 0 4px rgba(224,36,94,.15)}
+.ohlp-rung strong{text-transform:uppercase;letter-spacing:.05em;margin-top:6px}
 .ohlp select{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid rgba(var(--color-foreground,18,18,18),.3);background:transparent;color:inherit}
 </style>`;
 
@@ -133,32 +141,39 @@ export function renderRewardsPage({ mode, view = null, joined = false, joinError
         .join("")}</tbody></table>`
     : `<p class="ohlp-muted">Nothing yet.</p>`;
 
-  const tiersTable = `<table class="ohlp-tiers"><thead><tr><th>Tier</th><th>Spend in 12 months</th><th>Perks</th></tr></thead><tbody>${program.tiers
+  const year = new Date().toLocaleDateString("en-US", { timeZone: "America/Los_Angeles", year: "numeric" });
+  const tiersTable = `<div class="ohlp-ladder">${program.tiers
     .map(
       (t) =>
-        `<tr class="${t.id === tier.id ? "is-me" : ""}"><td>${e(t.name)}${t.id === tier.id ? " (you)" : ""}</td><td>${t.threshold ? `${e(money(t.threshold, cur))}+` : "Everyone"}</td><td class="ohlp-muted">${e(t.perks || "—")}</td></tr>`,
+        `<div class="ohlp-rung${t.id === tier.id ? " is-me" : ""}">${t.imageUrl ? `<div class="ohlp-pic"><img src="${e(t.imageUrl)}" alt="" loading="lazy" width="110" height="110"></div>` : ""}<strong>${e(t.name)}${t.id === tier.id ? " (you!)" : ""}</strong><span class="ohlp-muted">${t.threshold ? `${e(money(t.threshold, cur))}+ spent in ${year}` : "Everyone"}</span>${t.perks ? `<span class="ohlp-muted">${e(t.perks)}</span>` : ""}</div>`,
     )
-    .join("")}</tbody></table>`;
+    .join("")}</div>`;
 
   return `${top}<div class="ohlp" data-ohlp data-ohlp-one="${one}" data-ohlp-many="${P}">
 <h1>${name}</h1>
 ${joined ? `<div class="ohlp-new"><strong>Welcome${member.firstName ? `, ${e(member.firstName)}` : ""}!</strong> You're in.${program.joinBonus ? ` We've added ${n(program.joinBonus)} ${unit(program.joinBonus)} to get you started.` : ""}</div>` : ""}
 <div class="ohlp-hero">
   <div class="ohlp-card"><div class="ohlp-bal">${STAR}<div><div class="ohlp-big" data-ohlp-points>${n(member.points)}</div><div class="ohlp-muted">${P} to spend${member.pending ? ` · ${n(member.pending)} pending until your orders ship` : ""}</div></div></div></div>
-  <div class="ohlp-card"><span class="ohlp-tier">${e(tier.name)}</span>
-    <div class="ohlp-muted" style="margin-top:8px">${tier.perks ? e(tier.perks) : "Your VIP tier"}</div>
-    ${next ? `<div class="ohlp-bar"><span style="width:${pct}%"></span></div><div class="ohlp-muted">Spend ${e(money(next.toGo, cur))} more in the next 12 months to reach <strong>${e(next.name)}</strong></div>` : `<div class="ohlp-muted" style="margin-top:8px">You're at our top tier. Thank you!</div>`}
+  <div class="ohlp-card"><div class="ohlp-me">${tier.imageUrl ? `<img src="${e(tier.imageUrl)}" alt="" width="84" height="84">` : ""}<div><span class="ohlp-tier">${e(tier.name)}</span>
+    <div class="ohlp-muted" style="margin-top:8px">${tier.perks ? e(tier.perks) : "Your tier"}</div></div></div>
+    ${next ? `<div class="ohlp-bar"><span style="width:${pct}%"></span></div><div class="ohlp-muted">Spend ${e(money(next.toGo, cur))} more this year to reach <strong>${e(next.name)}</strong></div>` : `<div class="ohlp-muted" style="margin-top:8px">You're at our top tier. Thank you!</div>`}
   </div>
 </div>
 <div class="ohlp-card"><h2>Redeem your ${P}</h2>${rewards ? `<div class="ohlp-grid">${rewards}</div>` : `<p class="ohlp-muted">Rewards are coming soon.</p>`}</div>
 <div class="ohlp-card" data-ohlp-codes><h2>Your codes</h2>${codeRows}</div>
 <div class="ohlp-card"><h2>Ways to earn</h2><ul class="ohlp-ways">
 <li><span>Shop with us</span><span class="ohlp-pts">${perDollar} ${unit(perDollar)} per ${e(money(1, cur))}</span></li>
-${program.joinBonus ? `<li><span>Join ${name}</span><span class="ohlp-done">✓ ${n(program.joinBonus)} ${unit(program.joinBonus)}</span></li>` : ""}
+${
+  program.joinBonus
+    ? member.joinBonusDone
+      ? `<li><span>Join ${name}</span><span class="ohlp-done">✓ ${n(program.joinBonus)} ${unit(program.joinBonus)}</span></li>`
+      : `<li><span>Welcome bonus with your first order</span><span class="ohlp-pts">${n(program.joinBonus)} ${unit(program.joinBonus)}</span></li>`
+    : ""
+}
 ${birthdayRow}
 ${socialRows}
 </ul><p class="ohlp-muted" style="margin:10px 0 0">${P} for an order arrive ${program.earnOn === "paid" ? "once it's paid" : "when it ships"}, on what you paid for the items (not shipping or tax).</p></div>
-<div class="ohlp-card"><h2>VIP tiers</h2>${tiersTable}<p class="ohlp-muted" style="margin:10px 0 0">Your tier is based on what you've spent with us in the last 12 months, and unlocks exclusive sales.</p></div>
+<div class="ohlp-card"><h2>Tiers</h2>${tiersTable}<p class="ohlp-muted" style="margin:10px 0 0">Your tier is based on what you've spent with us this calendar year (after discounts, before tax and shipping), and unlocks exclusive sales. Tiers start over on January 1; your Yiggybeans never expire.</p></div>
 <div class="ohlp-card"><h2>History</h2>${hist}</div>
 </div>
 ${SCRIPT}`;

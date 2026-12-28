@@ -74,8 +74,25 @@ function emailAttrs(attrs) {
   return out;
 }
 
+// Images embedded in the HTML itself (data: links, e.g. a pasted screenshot):
+// email can't carry them, so they're taken out (helpdesk replies send them as
+// attachments instead, see inlineImages)
+const DATA_IMG = /<img\b[^>]*?\bsrc\s*=\s*["']?\s*data:[^>]*>/gi;
+export function inlineImages(input) {
+  const files = [];
+  const html = String(input ?? "").replace(DATA_IMG, (tag) => {
+    const m = /data:(image\/(png|jpe?g|gif|webp));base64,([A-Za-z0-9+/=\s]+)/i.exec(tag);
+    if (m) files.push({ name: `image-${files.length + 1}.${m[2].toLowerCase().replace("jpeg", "jpg")}`, type: m[1].toLowerCase(), content: Buffer.from(m[3].replace(/\s/g, ""), "base64") });
+    return "";
+  });
+  return { html, files };
+}
+
 export function sanitizeHtml(input, { maxLength = 200_000, email = false } = {}) {
-  let html = String(input ?? "").slice(0, maxLength);
+  let html = String(input ?? "").replace(DATA_IMG, "").slice(0, maxLength);
+  // Cut short: never leave half a tag (it would show as text)
+  const lt = html.lastIndexOf("<");
+  if (String(input ?? "").length > maxLength && lt > html.lastIndexOf(">")) html = html.slice(0, lt);
   html = html.replace(/<!--[\s\S]*?-->/g, "").replace(DROP_WITH_CONTENT, "").replace(/<(script|style)\b[^>]*>/gi, "");
   const open = [];
   let out = "";

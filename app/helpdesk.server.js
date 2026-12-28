@@ -1,7 +1,7 @@
 import { createSign } from "node:crypto";
 import nodemailer from "nodemailer";
 import db from "./db.server";
-import { emailDocument, isBlank, sanitizeHtml, textToHtml } from "./email-html.server";
+import { emailDocument, inlineImages, isBlank, sanitizeHtml, textToHtml } from "./email-html.server";
 
 // ---------------------------------------------------------------------------
 // Tickets from the help@ mailbox
@@ -557,6 +557,10 @@ const reSubject = (s) => (/^re:/i.test(s) ? s : `Re: ${s}`);
 // html: what staff wrote (cleaned here); their signature is added unless signature is false
 // files: [{ name, type, content: Buffer }] attached to the email
 export async function reply(shop, id, html, user, { status = "waiting", signature = true, files = [] } = {}) {
+  // Images pasted into the text itself go as attachments
+  const inline = inlineImages(html);
+  html = inline.html;
+  files = [...files, ...inline.files];
   const message = sanitizeHtml(html);
   if (isBlank(message) && !files.length) throw new HelpdeskError("Write a reply first.");
   const problem = attachmentProblem(files.map((f) => ({ name: f.name, size: f.content?.length ?? 0 })));

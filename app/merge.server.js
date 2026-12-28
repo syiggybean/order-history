@@ -393,6 +393,14 @@ const SPLIT = `#graphql
     }
   }`;
 
+// The fulfillment order as Shopify has it now: its line item ids change when
+// Shopify reworks it (an order edit, a merge, a hold), and the app's copy only
+// catches up at the next sync
+const FO_NOW = `#graphql
+  query MergeFoNow($id: ID!) {
+    fulfillmentOrder(id: $id) { id status lineItems(first: 100) { nodes { id remainingQuantity lineItem { id } } } }
+  }`;
+
 const sameContents = (fo, want) => {
   const have = new Map();
   for (const n of fo?.lineItems?.nodes ?? []) if (n.remainingQuantity > 0) have.set(n.lineItem?.id, (have.get(n.lineItem?.id) ?? 0) + n.remainingQuantity);
@@ -538,9 +546,20 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
         }
       }
     } else {
-      if (s.appHoldId) await releaseHold(admin, s);
+      if (s.appHoldId) {
+        await releaseHold(admin, s);
+        await db.shipment.update({ where: { id: s.id }, data: { appHoldId: null } });
+      }
+      // Its line item ids fresh from Shopify (the order's line items are the stable key)
+      const now = (await gql(admin, FO_NOW, { id: s.fulfillmentOrderId }))?.fulfillmentOrder;
+      const nowIds = new Map((now?.lineItems?.nodes ?? []).filter((n) => n.remainingQuantity > 0).map((n) => [n.lineItem?.id, n.id]));
+      const missing = [...new Set(parts.flatMap((p) => p.items.map((i) => lineItemOf.get(String(i.id)))))].filter((li) => !li || !nowIds.has(li));
+      if (!now || !["OPEN", "SCHEDULED", "ON_HOLD"].includes(now.status) || missing.length) {
+        await syncOrder(shop, admin, s.orderId);
+        throw new ShippingError(`${s.orderName} changed in Shopify since the app last looked. The app has caught up now: reload the customer and save again.`);
+      }
       // Split one part off at a time; the last part keeps what's left
-      let current = { id: s.fulfillmentOrderId, ids: new Map(lines.map((l) => [l.lineItemId, String(l.foLineItemId)])) };
+      let current = { id: s.fulfillmentOrderId, ids: nowIds };
       for (const p of parts.slice(1)) {
         const want = new Map();
         for (const i of p.items) {
