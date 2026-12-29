@@ -521,6 +521,8 @@ model Shipment {
   releaseDay         String?
   // Items on it that more open orders want than there's stock for: [{title, ordered, inStock}] (JSON), else null
   understocked       String?
+  // Waiting on a pre-order, but these items could ship now: [{foLineItemId, title, quantity}] (JSON), else null
+  partReady          String?
   // Shopify customer (for Order Merge: same customer and address)
   customerId         String?
   // Order Merge: the merge it belongs to. The main shipment carries the other orders'
@@ -1013,9 +1015,27 @@ model LoyaltyRedemption {
   usedAt      DateTime?
   orderId     String?
   orderName   String?
+  // The customer's email about this code (see loyalty-email.server)
+  emailedAt   DateTime?
+  emailError  String?
+  emailTries  Int       @default(0)
 
   @@index([shop, customerId])
   @@index([shop, status])
+}
+
+// Loyalty emails to customers, edited in Rewards → Emails (key: tierCode, rewardCode)
+model LoyaltyEmailTemplate {
+  id        Int      @id @default(autoincrement())
+  shop      String
+  key       String
+  subject   String
+  html      String
+  enabled   Boolean  @default(true)
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+
+  @@unique([shop, key])
 }
 
 // ---------------------------------------------------------------------------
@@ -2070,4 +2090,17 @@ model Sale {
   updatedAt    DateTime  @default(now()) @updatedAt
 
   @@index([shop])
+}
+
+// The daily "part of these can ship now" email (pre-order shipments with in-stock items)
+model PartReadySettings {
+  id                Int       @id @default(autoincrement())
+  shop              String    @unique
+  enabled           Boolean   @default(true)
+  recipients        String    @default("")
+  internationalOnly Boolean   @default(true)
+  sendHour          Int       @default(8)
+  lastSentDay       String?
+  lastSentAt        DateTime?
+  lastError         String?
 }

@@ -411,6 +411,18 @@ export function waveLines(s, today, products = {}) {
     .filter(Boolean);
 }
 
+// The items of a pre-order shipment that could ship now: stocked items not on
+// pre-order, with stock for them. JSON [{foLineItemId, title, quantity}], or
+// null unless some (but not all) of its items can go.
+export function partReadyOf(s, today, products, inStock) {
+  const lines = linesOf(s);
+  const one = (l) => ({ ...s, lines: JSON.stringify([l]) });
+  const can = lines.filter((l) => l.tracked && l.inventoryItemId && !preorderLines(one(l), today, products).length && !waveLines(one(l), today, products).length && inStock(l));
+  const later = lines.filter((l) => preorderLines(one(l), today, products).length || waveLines(one(l), today, products).length);
+  if (!can.length || !later.length) return null;
+  return JSON.stringify(can.map((l) => ({ foLineItemId: l.foLineItemId, title: lineLabel(l), quantity: l.quantity })));
+}
+
 export function preorderLines(s, today, products = {}) {
   return linesOf(s)
     .map((l) => {
@@ -547,12 +559,16 @@ export function allocate(shipments, stock, now = new Date(), products = {}, { ah
     }
     const state = reason ? "waiting" : "ready";
     const releaseDay = releaseDayOf(s, today, products);
-    if (state !== s.state || reason !== s.waitingReason || releaseDay !== (s.releaseDay ?? null)) {
+    // Waiting on a pre-order, but some of its items could go now (in stock,
+    // not on pre-order): those can be split off into their own shipment
+    const partReady = state === "waiting" && reason?.startsWith("Pre-order") && !s.mergeGroupId ? partReadyOf(s, readyDay, products, (l) => (free[key(l, s)] ?? 0) >= l.quantity) : null;
+    if (state !== s.state || reason !== s.waitingReason || releaseDay !== (s.releaseDay ?? null) || partReady !== (s.partReady ?? null)) {
       changes.set(s.id, {
         state,
         waitingReason: reason,
         readyAt: state === "ready" ? (s.readyAt ?? now) : null,
         releaseDay,
+        partReady,
       });
     }
   }
@@ -862,6 +878,7 @@ const viewShipment = (s) => ({
   waitingReason: s.waitingReason,
   releaseDay: s.releaseDay ?? null,
   understocked: json(s.understocked, null),
+  partReady: json(s.partReady, null),
   // Order Merge: a merged box (the other orders' items), or part of one
   merge: s.mergeGroupId
     ? s.mergedInto
@@ -915,6 +932,7 @@ export function shipmentWhere(shop, filter = {}) {
   if (filter.method) where.shippingMethod = filter.method;
   if (filter.country === "domestic") where.country = "US";
   if (filter.country === "international") where.NOT = { country: "US" };
+  if (filter.partReady) where.partReady = { not: null };
   if (filter.q) {
     const q = String(filter.q).trim();
     where.OR = [

@@ -118,8 +118,11 @@ export function addressInput(form) {
   if (!a.city) throw new AddressError("Enter the city.");
   if (!/^[A-Z]{2}$/.test(a.countryCode)) throw new AddressError("Enter the country as a two-letter code, like US or CA.");
   if (!a.lastName && !a.firstName && !a.company) throw new AddressError("Enter a name to ship to.");
-  // Empty fields are left out rather than sent as blanks
-  return Object.fromEntries(Object.entries(a).filter(([, x]) => x !== ""));
+  // Shopify keeps any field that's left out, so a line staff cleared (apt,
+  // company, phone, name) is sent as a blank to clear it. Province and ZIP
+  // are left out when empty, as some countries have none.
+  const keep = new Set(["firstName", "lastName", "company", "address2", "phone"]);
+  return Object.fromEntries(Object.entries(a).filter(([k, x]) => x !== "" || keep.has(k)));
 }
 
 // Change the address on the chosen orders. Each order is checked again here

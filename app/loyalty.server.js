@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import db from "./db.server";
+import { emailCode, retryCodeEmails } from "./loyalty-email.server";
 import { dayInStore, errorMessage, gql } from "./preorders.server";
 
 // ---------------------------------------------------------------------------
@@ -74,9 +75,13 @@ const tierImage = (t) => {
 
 // Every customer is a member from this day unless the setting says otherwise
 export const DEFAULT_OPEN_FROM = "2027-01-01";
+// Reward types: "amount" ($ off), "percent" (% off; amount is the percent) and
+// "cashout" (every whole step of points becomes $ off in one code: points per
+// amount dollars, e.g. 100 per $1)
+export const REWARD_TYPES = ["cashout", "amount", "percent"];
 export const DEFAULT_REWARDS = [
-  { id: "r1", name: "$1 off", points: 100, amount: 1, minSubtotal: null },
-  { id: "r10", name: "$10 off", points: 1000, amount: 10, minSubtotal: null },
+  { id: "r1", type: "cashout", name: "Cash out", points: 100, amount: 1, minSubtotal: null },
+  { id: "r10", type: "percent", name: "10% off", points: 1000, amount: 10, minSubtotal: null },
 ];
 
 export async function getLoyaltySettings(shop, fresh = null) {
@@ -99,6 +104,19 @@ export async function getLoyaltySettings(shop, fresh = null) {
     console.log(`[loyalty] ${shop}: tier perks and codes added`);
     return getLoyaltySettings(shop, await db.loyaltySettings.update({ where: { shop }, data: { tiers: JSON.stringify(tiers) } }));
   }
+  // Rewards from before reward types: "$10 off" becomes 10% off (same
+  // points) and "$1 off" becomes cash out (every 100 points = $1, in one code)
+  const savedRewards = json(st.rewards, null);
+  if (Array.isArray(savedRewards) && savedRewards.length && !savedRewards.some((r) => "type" in r)) {
+    const rewards = savedRewards.map((r) => {
+      const amt = Number(r.amount);
+      if (amt === 10 && /^\$?10(\.00)? off$/i.test(String(r.name).trim())) return { ...r, type: "percent", name: "10% off", amount: 10 };
+      if (amt === 1 && /^\$?1(\.00)? off$/i.test(String(r.name).trim())) return { ...r, type: "cashout", name: "Cash out" };
+      return { ...r, type: "amount" };
+    });
+    console.log(`[loyalty] ${shop}: rewards moved to types (10% off, cash out)`);
+    return getLoyaltySettings(shop, await db.loyaltySettings.update({ where: { shop }, data: { rewards: JSON.stringify(rewards) } }));
+  }
   // "Dongobean" was a typo for Dangobean (tags and sales follow the new name)
   if (Array.isArray(saved) && saved.some((t) => /^dongobean$/i.test(String(t.name).trim()) || t.image === "dongobean")) {
     const tiers = saved.map((t) => ({
@@ -118,9 +136,17 @@ export function programOf(st) {
     .map((t) => ({ id: String(t.id), name: String(t.name), threshold: Number(t.threshold) || 0, perks: t.perks ?? "", codePercent: pct(t.codePercent), ...tierImage(t) }))
     .sort((a, b) => a.threshold - b.threshold);
   const rewards = (json(st.rewards, null) ?? DEFAULT_REWARDS)
-    .map((r) => ({ id: String(r.id), name: String(r.name), points: Math.round(Number(r.points)) || 0, amount: Number(r.amount) || 0, minSubtotal: r.minSubtotal ? Number(r.minSubtotal) : null }))
-    .filter((r) => r.points > 0 && r.amount > 0)
-    .sort((a, b) => a.points - b.points);
+    .map((r) => ({
+      id: String(r.id),
+      type: REWARD_TYPES.includes(r.type) ? r.type : "amount",
+      name: String(r.name),
+      points: Math.round(Number(r.points)) || 0,
+      amount: Number(r.amount) || 0,
+      minSubtotal: r.minSubtotal ? Number(r.minSubtotal) : null,
+    }))
+    .filter((r) => r.points > 0 && r.amount > 0 && (r.type !== "percent" || r.amount <= 100))
+    // Cash out first, then by points
+    .sort((a, b) => (b.type === "cashout") - (a.type === "cashout") || a.points - b.points);
   const socials = (json(st.socials, null) ?? [])
     .map((x) => ({ id: String(x.id), label: String(x.label), url: String(x.url), points: Math.round(Number(x.points)) || 0 }))
     .filter((x) => x.label && /^https:\/\//.test(x.url) && x.points > 0);
@@ -176,13 +202,18 @@ export async function saveLoyaltySettings(shop, input, user) {
   if (!tiers.length) throw new LoyaltyError("Keep at least one tier.");
   if (tiers.some((t) => !t.name)) throw new LoyaltyError("Every tier needs a name.");
   if (!tiers.some((t) => t.threshold === 0)) throw new LoyaltyError("One tier needs to start at $0, so every member has a tier.");
-  const rewards = listInput(input.rewards, 20).map((r) => ({
-    id: String(r.id || id()),
-    name: String(r.name ?? "").trim().slice(0, 60),
-    points: Math.round(num(r.points, 1, 10000000, "Reward points")),
-    amount: round2(num(r.amount, 0.01, 100000, "Reward amount")),
-    minSubtotal: r.minSubtotal === "" || r.minSubtotal == null ? null : round2(num(r.minSubtotal, 0, 100000, "Minimum order")),
-  }));
+  const rewards = listInput(input.rewards, 20).map((r) => {
+    const type = REWARD_TYPES.includes(r.type) ? r.type : "amount";
+    return {
+      id: String(r.id || id()),
+      type,
+      name: String(r.name ?? "").trim().slice(0, 60),
+      points: Math.round(num(r.points, 1, 10000000, "Reward points")),
+      amount: type === "percent" ? Math.round(num(r.amount, 1, 100, "Reward % off")) : round2(num(r.amount, 0.01, 100000, "Reward amount")),
+      minSubtotal: r.minSubtotal === "" || r.minSubtotal == null ? null : round2(num(r.minSubtotal, 0, 100000, "Minimum order")),
+    };
+  });
+  if (rewards.filter((r) => r.type === "cashout").length > 1) throw new LoyaltyError("Keep just one cash-out reward.");
   if (rewards.some((r) => !r.name)) throw new LoyaltyError("Every reward needs a name.");
   const socials = listInput(input.socials, 10).map((x) => ({
     id: String(x.id || id()),
@@ -254,6 +285,8 @@ export async function recount(shop, customerId, now = new Date()) {
   const member = await db.loyaltyMember.findUnique({ where: { shop_customerId: { shop, customerId: key } } });
   if (!member) return null;
   const program = await getProgram(shop);
+  // Below 0 only when a refunded order's points were already spent on a code
+  // that was used; new orders bring it back up
   const entries = await db.loyaltyEntry.findMany({ where: { shop, customerId: key, status: { not: "void" } } });
   const points = entries.filter((e) => e.status === "available").reduce((n, e) => n + e.points, 0);
   const pending = entries.filter((e) => e.status === "pending").reduce((n, e) => n + e.points, 0);
@@ -382,9 +415,10 @@ export async function adjustPoints(shop, customerId, points, note, user, { set =
   const why = String(note ?? "").trim();
   if (!why) throw new LoyaltyError("Add a short reason.");
   if (!(await getMember(shop, key))) throw new LoyaltyError("That customer isn't a member.");
-  const m = set ? await recount(shop, key) : null;
+  const m = await recount(shop, key);
   const n = set ? want - m.points : want;
   if (n === 0) throw new LoyaltyError(set ? "The balance is already that." : "Enter a number other than 0.");
+  if (m.points + n < 0) throw new LoyaltyError(`That would take the balance below 0 (it's ${m.points.toLocaleString()}).`);
   await award(shop, key, { points: n, kind: "adjust", note: why.slice(0, 200), by: user?.name ?? null });
   return recount(shop, key);
 }
@@ -523,16 +557,40 @@ export async function syncLoyaltyOrder(shop, order) {
           ...(points <= 0 ? { status: "void" } : ready ? { status: "available", availableAt: new Date() } : {}),
         },
       });
+      // Shipped: its spend now counts toward tier codes
+      if (points > 0 && ready) kickTierTags(shop);
     } else if (base.status === "available") {
       const diff = points - (base.points + adjusted);
       await db.loyaltyEntry.update({ where: { id: base.id }, data: { orderSubtotal: subtotal } });
       if (diff !== 0) {
-        await award(shop, key, {
-          points: diff,
-          kind: "order_adjust",
-          ref: `order-adj:${order.id}:${order.updated_at ?? Date.now()}`,
-          note: order.cancelled_at ? `${order.name} was cancelled` : diff < 0 ? `${order.name} was refunded or edited` : `${order.name} was edited`,
-        }).then((e) => e && db.loyaltyEntry.update({ where: { id: e.id }, data: { orderId, orderName: order.name ?? null } }));
+        const ref = `order-adj:${order.id}:${order.updated_at ?? Date.now()}`;
+        const tag = (e) => e && db.loyaltyEntry.update({ where: { id: e.id }, data: { orderId, orderName: order.name ?? null } });
+        let take = diff;
+        if (diff > 0) {
+          // Points back (un-cancelled, edited up): first undo what was let go when the balance was 0
+          const forgiven = await db.loyaltyEntry.findMany({ where: { shop, customerId: key, kind: "order_adjust", orderId, status: "forgiven" } });
+          for (const f of forgiven) {
+            if (take <= 0) break;
+            const owed = -f.points;
+            if (owed <= take) {
+              await db.loyaltyEntry.update({ where: { id: f.id }, data: { status: "void" } });
+              take -= owed;
+            } else {
+              await db.loyaltyEntry.update({ where: { id: f.id }, data: { points: f.points + take } });
+              take = 0;
+            }
+          }
+        }
+        if (take < 0) {
+          // Points already turned into a code that hasn't been used: the code is
+          // cancelled and its points come back first. Whatever was spent on
+          // codes already used is still taken, so the balance can go below 0
+          // until new orders earn it back.
+          const bal = Math.max(0, (await recount(shop, key))?.points ?? 0);
+          if (-take > bal) await rescindCodes(shop, key, -take - bal, order.name);
+        }
+        const note = order.cancelled_at ? `${order.name} was cancelled` : diff < 0 ? `${order.name} was refunded or edited` : `${order.name} was edited`;
+        if (take !== 0) await award(shop, key, { points: take, kind: "order_adjust", ref, note }).then(tag);
       }
     } else if (base.status === "void" && points > 0) {
       // Uncancelled / restored
@@ -644,14 +702,17 @@ export async function redeem(shop, admin, customerId, rewardId) {
     if (!m || m.status !== "active") throw new LoyaltyError("Only members can do this.");
     const program = await getProgram(shop);
     if (!program.enabled) throw new LoyaltyError("Rewards are paused right now.");
-    const reward = program.rewards.find((r) => r.id === String(rewardId));
-    if (!reward) throw new LoyaltyError("That reward isn't available anymore.");
-    if (m.points < reward.points) throw new LoyaltyError(`You need ${(reward.points - m.points).toLocaleString()} more ${program.pointsName} for this.`);
+    const offer = offerFor(program.rewards.find((r) => r.id === String(rewardId)), m.points);
+    if (!offer) throw new LoyaltyError("That reward isn't available anymore.");
+    if (offer.short > 0) throw new LoyaltyError(`You need ${offer.short.toLocaleString()} more ${program.pointsName} for this.`);
+    const reward = { ...offer.reward, name: offer.name, points: offer.points };
+    const percent = reward.type === "percent";
 
     const code = newCode();
     const entry = await award(shop, key, { points: -reward.points, kind: "redeem", note: reward.name });
     const red = await db.loyaltyRedemption.create({
-      data: { shop, customerId: key, rewardId: reward.id, rewardName: reward.name, points: reward.points, amount: reward.amount, minSubtotal: reward.minSubtotal, code, entryId: entry.id, expiresAt: null },
+      // amount: dollars off (0 for a % code)
+      data: { shop, customerId: key, rewardId: reward.id, rewardName: reward.name, points: reward.points, amount: percent ? 0 : reward.amount, minSubtotal: reward.minSubtotal, code, entryId: entry.id, expiresAt: null },
     });
     await db.loyaltyEntry.update({ where: { id: entry.id }, data: { ref: `redeem:${red.id}` } });
     try {
@@ -662,7 +723,10 @@ export async function redeem(shop, admin, customerId, rewardId) {
           startsAt: new Date().toISOString(),
           // Never expires
           context: { customers: { add: [customerGid(key)] } },
-          customerGets: { value: { discountAmount: { amount: String(reward.amount), appliesOnEachItem: false } }, items: { all: true } },
+          customerGets: {
+            value: percent ? { percentage: reward.amount / 100 } : { discountAmount: { amount: String(reward.amount), appliesOnEachItem: false } },
+            items: { all: true },
+          },
           ...(reward.minSubtotal ? { minimumRequirement: { subtotal: { greaterThanOrEqualToSubtotal: String(reward.minSubtotal) } } } : {}),
           usageLimit: 1,
           appliesOncePerCustomer: true,
@@ -682,6 +746,8 @@ export async function redeem(shop, admin, customerId, rewardId) {
       throw new LoyaltyError(`We couldn't create your code just now. Your ${program.pointsName} are safe; please try again in a minute.`);
     }
     const after = await recount(shop, key);
+    // The code by email too, if that email is on (not waited for)
+    emailCode(shop, red.id, { program }).catch(() => {});
     return { code, amount: reward.amount, rewardName: reward.name, points: after.points };
   });
 }
@@ -693,11 +759,41 @@ export async function redeem(shop, admin, customerId, rewardId) {
 // on (before it, staff can give them to a member to try it out).
 // ---------------------------------------------------------------------------
 
+async function settledSpend(shop, key, year) {
+  const rows = await db.loyaltyEntry.findMany({ where: { shop, customerId: key, kind: { in: ["order", "spend"] }, status: "available" } });
+  return round2(rows.filter((e) => e.orderedAt && yearOf(e.orderedAt) === year).reduce((n, e) => n + (e.orderSubtotal ?? 0), 0));
+}
+
 export async function grantTierCodes(shop, admin, { customerId = null, force = false, limit = 50, now = new Date() } = {}) {
   const program = await getProgram(shop);
+  const year = yearOf(now);
+  // Spend fell back below a tier this year (a cancelled or refunded order):
+  // that tier's unused code from this year is taken back. Last year's codes
+  // stay good when tiers start over.
+  const issued = await db.loyaltyRedemption.findMany({
+    where: { shop, status: "issued", rewardId: { startsWith: "tier:" }, ...(customerId ? { customerId: customerKey(customerId) } : {}) },
+  });
+  for (const r of issued) {
+    const [, tierId, y] = r.rewardId.split(":");
+    const t = program.tiers.find((x) => x.id === tierId);
+    if (y !== year || !t) continue;
+    const m = await recount(shop, r.customerId, now);
+    if (!m || m.tierSpend >= t.threshold) continue;
+    try {
+      if (r.discountId) {
+        const data = await gql(admin, DISCOUNT_DELETE, { id: r.discountId });
+        const errs = (data?.discountCodeDelete?.userErrors ?? []).filter((e) => !/not exist|not found/i.test(e.message));
+        if (errs.length) throw new Error(errs.map((e) => e.message).join("; "));
+      }
+      // Only if it wasn't used meanwhile
+      await db.loyaltyRedemption.updateMany({ where: { id: r.id, status: "issued" }, data: { status: "revoked", error: `Spend fell below ${t.name}` } });
+      console.log(`[loyalty] ${shop}: ${r.rewardName} code taken back from ${m.email ?? m.customerId} (spend now ${m.tierSpend})`);
+    } catch (e) {
+      console.error(`[loyalty] ${shop}: taking back ${r.code}:`, errorMessage(e));
+    }
+  }
   const withCode = program.tiers.filter((t) => t.codePercent);
   if (!withCode.length || (!force && (!program.enabled || !isOpen(program, now)))) return { given: 0 };
-  const year = yearOf(now);
   const where = { shop, status: "active", ...(customerId ? { customerId: customerKey(customerId) } : { tierSpend: { gte: Math.min(...withCode.map((t) => t.threshold)) } }) };
   const members = await db.loyaltyMember.findMany({ where });
   let given = 0;
@@ -706,11 +802,16 @@ export async function grantTierCodes(shop, admin, { customerId = null, force = f
     await withLock(`${shop}|${cand.customerId}`, async () => {
       const m = await recount(shop, cand.customerId, now);
       if (!m || m.status !== "active") return;
-      const due = withCode.filter((t) => m.tierSpend >= t.threshold);
+      // Codes go by settled spend: orders whose points are in (shipped, or paid
+      // if points come on payment), so an order placed and cancelled before
+      // shipping never makes a code
+      const settled = await settledSpend(shop, m.customerId, year);
+      const due = withCode.filter((t) => settled >= t.threshold);
       for (const t of due) {
         const rewardId = `tier:${t.id}:${year}`;
-        // Given (or cancelled by staff) already this year; a failed one is tried again
-        if (await db.loyaltyRedemption.findFirst({ where: { shop, customerId: m.customerId, rewardId, status: { not: "failed" } } })) continue;
+        // Given (or cancelled by staff) already this year; a failed one is tried
+        // again, and one taken back is given again on reaching the tier again
+        if (await db.loyaltyRedemption.findFirst({ where: { shop, customerId: m.customerId, rewardId, status: { in: ["issued", "used", "cancelled"] } } })) continue;
         const name = `${t.name} ${t.codePercent}% off`;
         const code = newCode();
         const expiresAt = new Date(now.getTime() + TIER_CODE_DAYS * 86400000);
@@ -737,6 +838,7 @@ export async function grantTierCodes(shop, admin, { customerId = null, force = f
           await db.loyaltyRedemption.update({ where: { id: red.id }, data: { discountId } });
           given++;
           console.log(`[loyalty] ${shop}: ${name} code for ${m.email ?? m.customerId}`);
+          await emailCode(shop, red.id, { program });
         } catch (e) {
           await db.loyaltyRedemption.update({ where: { id: red.id }, data: { status: "failed", error: errorMessage(e).slice(0, 300) } });
           console.error(`[loyalty] ${shop}: ${name} code for ${m.customerId} failed:`, errorMessage(e));
@@ -746,6 +848,60 @@ export async function grantTierCodes(shop, admin, { customerId = null, force = f
   }
   return { given };
 }
+
+// A refund takes back points the member has already turned into codes: their
+// unused codes (newest first) are cancelled in Shopify and the points return,
+// until there's enough. Returns the points freed.
+async function rescindCodes(shop, key, need, orderName, admin = null) {
+  const open = await db.loyaltyRedemption.findMany({ where: { shop, customerId: key, status: "issued" }, orderBy: { createdAt: "desc" } });
+  const withPoints = open.filter((r) => r.points > 0).sort((a, b) => b.createdAt - a.createdAt || b.id - a.id);
+  if (!withPoints.length) return 0;
+  if (!admin) {
+    try {
+      const { unauthenticated } = await import("./shopify.server");
+      ({ admin } = await unauthenticated.admin(shop));
+    } catch (e) {
+      console.error(`[loyalty] ${shop}: can't reach Shopify to cancel codes:`, errorMessage(e));
+      return 0;
+    }
+  }
+  let freed = 0;
+  for (const r of withPoints) {
+    if (freed >= need) break;
+    try {
+      if (r.discountId) {
+        const data = await gql(admin, DISCOUNT_DELETE, { id: r.discountId });
+        const errs = (data?.discountCodeDelete?.userErrors ?? []).filter((e) => !/not exist|not found/i.test(e.message));
+        if (errs.length) throw new Error(errs.map((e) => e.message).join("; "));
+      }
+      // Only if it wasn't used meanwhile
+      const done = await db.loyaltyRedemption.updateMany({ where: { id: r.id, status: "issued" }, data: { status: "cancelled", error: `Taken back: ${orderName ?? "an order"} was refunded or cancelled` } });
+      if (!done.count) continue;
+      await award(shop, key, { points: r.points, kind: "refund_reward", ref: `refund:${r.id}`, note: `${r.code} cancelled (${orderName ?? "order"} refunded)`, by: "MonkeyBean" });
+      freed += r.points;
+      console.log(`[loyalty] ${shop}: ${r.code} cancelled for ${key}: ${orderName} refunded`);
+    } catch (e) {
+      console.error(`[loyalty] ${shop}: cancelling ${r.code}:`, errorMessage(e));
+    }
+  }
+  return freed;
+}
+
+// What a reward is for a member with this many points: { reward, name, points
+// (what it costs now), short (points still needed) }. Cash out turns every
+// whole step into one $ off code: 830 points at 100 per $1 is $8 off for 800.
+export function offerFor(reward, balance) {
+  if (!reward) return null;
+  const have = Math.max(0, Number(balance) || 0);
+  if (reward.type === "cashout") {
+    const steps = Math.floor(have / reward.points);
+    if (steps < 1) return { reward, name: `${reward.name}: ${money$(reward.amount)} off for every ${reward.points.toLocaleString()}`, points: reward.points, short: reward.points - have };
+    const dollars = round2(steps * reward.amount);
+    return { reward: { ...reward, amount: dollars }, name: `${money$(dollars)} off`, points: steps * reward.points, short: 0 };
+  }
+  return { reward, name: reward.name, points: reward.points, short: Math.max(0, reward.points - have) };
+}
+const money$ = (n) => `$${Number(n) % 1 ? Number(n).toFixed(2) : Number(n)}`;
 
 // Staff: cancel an unused code and give the points back
 export async function cancelRedemption(shop, admin, redemptionId, user) {
@@ -785,7 +941,7 @@ export async function memberView(shop, customerId) {
   if (!m || m.status !== "active") return null;
   const program = await getProgram(shop);
   const [entries, codes, socialsDone] = await Promise.all([
-    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, status: { not: "void" }, kind: { not: "spend" } }, orderBy: { createdAt: "desc" }, take: 50 }),
+    db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, status: { notIn: ["void", "forgiven"] }, kind: { not: "spend" } }, orderBy: { createdAt: "desc" }, take: 50 }),
     db.loyaltyRedemption.findMany({ where: { shop, customerId: m.customerId, status: { in: ["issued", "used"] } }, orderBy: { createdAt: "desc" }, take: 20 }),
     db.loyaltyEntry.findMany({ where: { shop, customerId: m.customerId, kind: { in: ["social", "join"] } }, select: { ref: true } }),
   ]);
@@ -843,7 +999,7 @@ export async function memberPanel(shop, customerId) {
     next: next ? { name: next.name, toGo: next.toGo, perks: next.perks || null, image: next.imageUrl ?? null } : null,
     // Share of the way from this tier's threshold to the next one's
     progress: next && span > 0 ? Math.max(0, Math.min(1, (member.tierSpend - tier.threshold) / span)) : 1,
-    rewards: program.rewards.map((r) => ({ id: r.id, name: r.name, points: r.points, amount: r.amount, minSubtotal: r.minSubtotal ?? null })),
+    rewards: program.rewards.map((r) => offerFor(r, member.points)).map((o) => ({ id: o.reward.id, name: o.name, points: o.points, minSubtotal: o.reward.minSubtotal ?? null })),
     codes: view.codes.filter((c) => c.status === "issued").slice(0, 5).map((c) => ({ code: c.code, name: c.name, minSubtotal: c.minSubtotal ?? null })),
   };
 }
@@ -921,7 +1077,19 @@ export async function memberHistory(shop, customerId) {
   ]);
   return {
     entries: entries.map((e) => ({ id: e.id, at: e.createdAt.toISOString(), text: entryText(e), points: e.points, status: e.status, by: e.by, kind: e.kind })),
-    codes: codes.map((c) => ({ id: c.id, code: c.code, name: c.rewardName, points: c.points, status: c.status, error: c.error, createdAt: c.createdAt.toISOString(), expiresAt: c.expiresAt?.toISOString() ?? null, usedOn: c.orderName })),
+    codes: codes.map((c) => ({
+      id: c.id,
+      code: c.code,
+      name: c.rewardName,
+      points: c.points,
+      status: c.status,
+      error: c.error,
+      createdAt: c.createdAt.toISOString(),
+      expiresAt: c.expiresAt?.toISOString() ?? null,
+      usedOn: c.orderName,
+      emailedAt: c.emailedAt?.toISOString() ?? null,
+      emailError: c.emailError ?? null,
+    })),
   };
 }
 
@@ -934,12 +1102,14 @@ export async function recentActivity(shop, take = 100) {
 }
 
 export async function loyaltyStats(shop) {
-  const [members, sums, issued, used, codesValue] = await Promise.all([
+  const [members, sums, issued, used, codesValue, byTier] = await Promise.all([
     db.loyaltyMember.count({ where: { shop, status: "active" } }),
     db.loyaltyMember.aggregate({ where: { shop, status: "active" }, _sum: { points: true, pending: true, lifetime: true } }),
     db.loyaltyRedemption.count({ where: { shop, status: { in: ["issued", "used"] } } }),
     db.loyaltyRedemption.count({ where: { shop, status: "used" } }),
     db.loyaltyRedemption.aggregate({ where: { shop, status: "used" }, _sum: { amount: true } }),
+    // Members in each tier (this calendar year's spend)
+    db.loyaltyMember.groupBy({ by: ["tier"], where: { shop, status: "active" }, _count: { _all: true } }),
   ]);
   return {
     members,
@@ -949,6 +1119,7 @@ export async function loyaltyStats(shop) {
     codesIssued: issued,
     codesUsed: used,
     discountGiven: codesValue._sum.amount ?? 0,
+    tiers: Object.fromEntries(byTier.map((g) => [g.tier ?? "", g._count._all])),
   };
 }
 
@@ -1035,6 +1206,7 @@ export function kickTierTags(shop, ms = 3000) {
         const { admin } = await unauthenticated.admin(shop);
         const r = await syncTierTags(shop, admin);
         const c = await grantTierCodes(shop, admin).catch((e) => (console.error(`[loyalty] ${shop}: tier codes:`, errorMessage(e)), {}));
+        await retryCodeEmails(shop).catch((e) => console.error(`[loyalty] ${shop}: code emails:`, errorMessage(e)));
         if (r.more || c.more) kickTierTags(shop, 5000);
       } catch (e) {
         console.error(`[loyalty] ${shop}: tier tags:`, errorMessage(e));

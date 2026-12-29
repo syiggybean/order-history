@@ -200,7 +200,10 @@ export async function runImport(shop, admin, rows, ratio, job) {
       });
       job.added++;
     } else if (entry.points !== want || entry.status === "void") {
-      await db.loyaltyEntry.update({ where: { id: entry.id }, data: { points: want, status: "available" } });
+      // A lower balance than last time never takes the member below 0
+      const bal = Math.max(0, (await recount(shop, key))?.points ?? 0);
+      const live = entry.status === "void" ? 0 : entry.points;
+      await db.loyaltyEntry.update({ where: { id: entry.id }, data: { points: Math.max(want, live - bal), status: "available" } });
       job.updated++;
     } else job.unchanged++;
     job.yiggybeans += want;

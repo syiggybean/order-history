@@ -2,7 +2,7 @@
 // sits inside the store's theme. Members only; everyone else gets a short note.
 
 import { escLiquid } from "./wishlist-page.server";
-import { money } from "./loyalty.server";
+import { money, offerFor } from "./loyalty.server";
 
 const e = escLiquid;
 const n = (x) => Number(x).toLocaleString("en-US");
@@ -91,10 +91,14 @@ export function renderRewardsPage({ mode, view = null, joined = false, joinError
   const unit = (x) => (Number(x) === 1 ? one : P);
 
   const rewards = program.rewards
-    .map((r) => {
-      const short = Math.max(0, r.points - member.points);
-      return `<div class="ohlp-reward"><strong>${e(r.name)}</strong><span class="ohlp-muted">${n(r.points)} ${unit(r.points)}${r.minSubtotal ? ` · orders over ${e(money(r.minSubtotal, cur))}` : ""}</span>
-<button type="button" class="ohlp-btn ohlp-btn--solid" data-ohlp-redeem="${e(r.id)}" data-ohlp-label="${e(r.name)}"${short ? " disabled" : ""}>${short ? `${n(short)} more ${unit(short)}` : "Redeem"}</button>
+    .map((r0) => {
+      // Cash out shows what all their points come to right now
+      const o = offerFor(r0, member.points);
+      const r = { ...r0, name: o.name, points: o.points };
+      const short = o.short;
+      const cash = r0.type === "cashout";
+      return `<div class="ohlp-reward${cash ? " ohlp-reward--cash" : ""}"><strong>${e(cash && !short ? `Cash out: ${r.name}` : r.name)}</strong><span class="ohlp-muted">${cash && !short ? `Uses ${n(r.points)} of your ${n(member.points)} ${P}` : `${n(r.points)} ${unit(r.points)}`}${r.minSubtotal ? ` · orders over ${e(money(r.minSubtotal, cur))}` : ""}</span>
+<button type="button" class="ohlp-btn ohlp-btn--solid" data-ohlp-redeem="${e(r.id)}" data-ohlp-label="${e(r.name)}"${short ? " disabled" : ""}>${short ? `${n(short)} more ${unit(short)}` : cash ? "Cash out" : "Redeem"}</button>
 <div class="ohlp-msg" role="status"></div></div>`;
     })
     .join("");
@@ -153,7 +157,7 @@ export function renderRewardsPage({ mode, view = null, joined = false, joinError
 <h1>${name}</h1>
 ${joined ? `<div class="ohlp-new"><strong>Welcome${member.firstName ? `, ${e(member.firstName)}` : ""}!</strong> You're in.${program.joinBonus ? ` We've added ${n(program.joinBonus)} ${unit(program.joinBonus)} to get you started.` : ""}</div>` : ""}
 <div class="ohlp-hero">
-  <div class="ohlp-card"><div class="ohlp-bal">${STAR}<div><div class="ohlp-big" data-ohlp-points>${n(member.points)}</div><div class="ohlp-muted">${P} to spend${member.pending ? ` · ${n(member.pending)} pending until your orders ship` : ""}</div></div></div></div>
+  <div class="ohlp-card"><div class="ohlp-bal">${STAR}<div><div class="ohlp-big" data-ohlp-points>${n(member.points)}</div><div class="ohlp-muted">${member.points < 0 ? `${P}: a refunded order's ${P} had already been used, so your next orders bring this back up to 0 first` : `${P} to spend`}${member.pending ? ` · ${n(member.pending)} pending until your orders ship` : ""}</div></div></div></div>
   <div class="ohlp-card"><div class="ohlp-me">${tier.imageUrl ? `<img src="${e(tier.imageUrl)}" alt="" width="84" height="84">` : ""}<div><span class="ohlp-tier">${e(tier.name)}</span>
     <div class="ohlp-muted" style="margin-top:8px">${tier.perks ? e(tier.perks) : "Your tier"}</div></div></div>
     ${next ? `<div class="ohlp-bar"><span style="width:${pct}%"></span></div><div class="ohlp-muted">Spend ${e(money(next.toGo, cur))} more this year to reach <strong>${e(next.name)}</strong></div>` : `<div class="ohlp-muted" style="margin-top:8px">You're at our top tier. Thank you!</div>`}

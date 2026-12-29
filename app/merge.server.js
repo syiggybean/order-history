@@ -420,7 +420,7 @@ export async function saveBoxes(shop, admin, { customerId, boxes }, user) {
   const batchOf = await batchesOf(ships);
   const canPlan = plannableIn(batchOf);
   for (const s of ships) {
-    if (s.customerId !== String(customerId)) throw new ShippingError(`${s.orderName} is for a different customer.`);
+    if ((s.customerId ?? "") !== String(customerId ?? "")) throw new ShippingError(`${s.orderName} is for a different customer.`);
     if (!canPlan(s)) throw new ShippingError(`${s.orderName} is packed or on its way already. Reload the customer.`);
     if (s.otherHold) throw new ShippingError(`${s.orderName} is on hold in Shopify (${s.otherHold}). Release that hold first.`);
   }

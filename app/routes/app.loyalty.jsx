@@ -26,8 +26,12 @@ import {
   setInvite,
 } from "../loyalty.server";
 import { importStatus, previewImport, startImport } from "../loyalty-import.server";
+import { LoyaltyEmailError, getEmailTemplates, resetEmailTemplate, saveEmailTemplate, sendTestEmail } from "../loyalty-email.server";
+import { LOYALTY_VARIABLES, renderLoyalty, unknownLoyaltyVariables } from "../loyalty-email";
+import { mailFrom, mailConfigured } from "../mailer.server";
+import { EmailDesigner } from "../components/EmailDesigner";
 
-const TABS = ["members", "activity", "settings"];
+const TABS = ["members", "activity", "emails", "settings"];
 
 export const loader = async ({ request }) => {
   const { admin, session, user, noAccess } = await loadWithAccess(request, "loyalty", "view");
@@ -43,11 +47,16 @@ export const loader = async ({ request }) => {
     tab === "activity" ? recentActivity(shop, 150) : null,
     storeUrl(shop, admin).catch(() => `https://${shop}`),
   ]);
+  const emails =
+    tab === "emails"
+      ? { templates: await getEmailTemplates(shop), from: mailConfigured() ? mailFrom(programOf(st).programName) : null, configured: mailConfigured() }
+      : null;
   const handle = shop.replace(/\.myshopify\.com$/, "");
   const apiKey = process.env.SHOPIFY_API_KEY ?? "";
   return {
     tab,
     stats,
+    emails,
     members,
     activity,
     program: programOf(st),
@@ -64,7 +73,7 @@ export const loader = async ({ request }) => {
   };
 };
 
-const NEEDS = { importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", spend: "manage", tierCodes: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
+const NEEDS = { saveEmail: "manage", resetEmail: "manage", testEmail: "manage", importPreview: "manage", importStart: "manage", importStatus: "view", search: "view", history: "view", add: "manage", remove: "manage", adjust: "manage", spend: "manage", tierCodes: "manage", cancelCode: "manage", invite: "manage", settings: "manage", birthday: "manage" };
 
 export const action = async ({ request }) => {
   const { admin, session, user } = await getStaff(request);
@@ -76,6 +85,12 @@ export const action = async ({ request }) => {
   const shop = session.shop;
   const customerId = String(form.get("customerId") ?? "");
   try {
+    if (intent === "saveEmail") {
+      await saveEmailTemplate(shop, String(form.get("key") ?? ""), { subject: form.get("subject"), html: form.get("html"), enabled: form.get("enabled") === "true" }, user);
+      return { intent, ok: true };
+    }
+    if (intent === "resetEmail") return (await resetEmailTemplate(shop, String(form.get("key") ?? "")), { intent, ok: true });
+    if (intent === "testEmail") return { intent, ok: true, sentTo: await sendTestEmail(shop, { subject: form.get("subject"), html: form.get("html") }, user) };
     if (intent === "importPreview") return { intent, ok: true, preview: previewImport(String(form.get("csv") ?? ""), form.get("ratio")) };
     if (intent === "importStart") return { intent, ok: true, job: startImport(shop, admin, String(form.get("csv") ?? ""), form.get("ratio"), user) };
     if (intent === "importStatus") return { intent, ok: true, job: importStatus(shop) };
@@ -135,7 +150,7 @@ export const action = async ({ request }) => {
       return { intent, ok: true };
     }
   } catch (e) {
-    if (e instanceof LoyaltyError) return { intent, customerId, error: e.message };
+    if (e instanceof LoyaltyError || e instanceof LoyaltyEmailError) return { intent, customerId, error: e.message };
     console.error(`[loyalty] ${intent}:`, errorMessage(e));
     return { intent, customerId, error: errorMessage(e) };
   }
@@ -189,16 +204,28 @@ function LoyaltyPage() {
       )}
       <s-section>
         <div style={{ display: "flex", gap: "10px", flexWrap: "wrap" }}>
-          <Stat label="Members" value={n(stats.members)} note="invite-only" />
+          <Stat label="Members" value={n(stats.members)} note={program.openFrom ? `every customer from ${program.openFrom}` : "invite-only"} />
           <Stat label={`${program.pointsName} to spend`} value={n(stats.points)} note={`${n(stats.pending)} pending`} />
           <Stat label={`${program.pointsName} earned`} value={n(stats.lifetime)} note="all time" />
           <Stat label="Codes redeemed" value={n(stats.codesIssued)} note={`${n(stats.codesUsed)} used`} />
-          <Stat label="Discount given" value={money(stats.discountGiven, program.currency)} note="on used codes" />
+          <Stat label="Discount given" value={money(stats.discountGiven, program.currency)} note="$ off codes used" />
+        </div>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "10px" }} aria-label="Members per tier">
+          {program.tiers.map((t) => (
+            <div key={t.id} style={{ flex: "1 1 120px", display: "flex", gap: "8px", alignItems: "center", padding: "8px 10px", border: "1px solid #e3e3e3", borderRadius: "10px", background: "#fff" }}>
+              {t.imageUrl && <img src={t.imageUrl} alt="" width="32" height="32" style={{ objectFit: "contain" }} />}
+              <div>
+                <div style={{ fontSize: "18px", fontWeight: 700, lineHeight: 1.1 }}>{n(stats.tiers?.[t.id] ?? 0)}</div>
+                <div style={muted}>{t.name}</div>
+              </div>
+            </div>
+          ))}
         </div>
         <div style={{ display: "flex", gap: "4px", marginTop: "14px", borderBottom: "1px solid #e3e3e3" }}>
           {[
             ["members", "Members"],
             ["activity", "Activity"],
+            ["emails", "Emails"],
             ["settings", "Settings"],
           ].map(([k, label]) => (
             <button
@@ -223,8 +250,43 @@ function LoyaltyPage() {
       </s-section>
       {tab === "members" && <MembersTab />}
       {tab === "activity" && <ActivityTab />}
+      {tab === "emails" && <EmailsTab />}
       {tab === "settings" && <SettingsTab />}
     </s-page>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Emails to members (their codes)
+// ---------------------------------------------------------------------------
+
+function EmailsTab() {
+  const { emails, canManage } = useLoaderData();
+  if (!emails) return null;
+  return (
+    <s-section>
+      {!emails.configured && (
+        <div style={{ marginBottom: "10px", padding: "10px 12px", borderRadius: "10px", background: "#fff4e5", color: "#7a4f01" }}>
+          Email isn&apos;t set up for MonkeyBean yet (Railway mail settings), so these won&apos;t send until it is.
+        </div>
+      )}
+      <div style={{ ...muted, marginBottom: "10px" }}>
+        Each code is emailed once, from the store&apos;s mailbox, to the member&apos;s email address. If sending fails it&apos;s tried again hourly for two days. A member&apos;s History
+        shows whether their code was emailed.
+      </div>
+      <EmailDesigner
+        templates={emails.templates}
+        variables={LOYALTY_VARIABLES}
+        render={renderLoyalty}
+        unknown={unknownLoyaltyVariables}
+        canEdit={canManage}
+        from={emails.from}
+        enabledHelp={{
+          tierCode: "when a member reaches Momobean or Dangobean and gets their code",
+          rewardCode: "when a member turns points into a code; they also see it on screen",
+        }}
+      />
+    </s-section>
   );
 }
 
@@ -540,6 +602,7 @@ function MemberRow({ m, program, shopAdmin, canManage }) {
                         {fmtDate(c.createdAt)}
                         {c.usedOn ? ` · used on ${c.usedOn}` : c.expiresAt ? ` · expires ${fmtDate(c.expiresAt)}` : ""}
                         {c.error ? ` · ${c.error}` : ""}
+                        {c.emailedAt ? ` · emailed ${fmtDate(c.emailedAt)}` : c.emailError ? ` · email not sent: ${c.emailError}` : ""}
                       </div>
                       {canManage && c.status === "issued" && (
                         <s-button variant="tertiary" tone="critical" onClick={() => act.submit({ intent: "cancelCode", customerId: m.customerId, redemptionId: String(c.id) }, { method: "post" })}>
@@ -804,7 +867,7 @@ function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
         <div key={r.id ?? i} style={{ display: "flex", gap: "6px", alignItems: "center", flexWrap: "wrap", marginBottom: "6px" }}>
           {cols.map((c) => (
             <label key={c.key} style={{ display: "inline-flex", gap: "4px", alignItems: "center" }}>
-              {c.label && <span style={muted}>{c.label}</span>}
+              {c.label && <span style={muted}>{typeof c.label === "function" ? c.label(r) : c.label}</span>}
               {c.preview?.(r)}
               {c.options ? (
                 <select
@@ -812,7 +875,7 @@ function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
                   disabled={disabled}
                   onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, [c.key]: e.target.value } : x)))}
                   style={{ ...input, width: c.width ?? "140px" }}
-                  aria-label={c.aria ?? c.label ?? c.key}
+                  aria-label={c.aria ?? c.key}
                 >
                   {c.options.map(([v, l]) => (
                     <option key={v} value={v}>
@@ -829,10 +892,10 @@ function ListEditor({ rows, setRows, cols, disabled, addLabel, blank }) {
                 disabled={disabled}
                 onChange={(e) => setRows(rows.map((x, j) => (j === i ? { ...x, [c.key]: e.target.value } : x)))}
                 style={{ ...input, width: c.width ?? "100px" }}
-                aria-label={c.aria ?? c.label ?? c.key}
+                aria-label={c.aria ?? c.key}
               />
               )}
-              {c.suffix && <span style={muted}>{c.suffix}</span>}
+              {c.suffix && <span style={muted}>{typeof c.suffix === "function" ? c.suffix(r) : c.suffix}</span>}
             </label>
           ))}
           {!disabled && (
@@ -981,18 +1044,38 @@ function SettingsTab() {
       </s-section>
       <s-section heading="Rewards">
         <div style={{ ...muted, marginBottom: "8px" }}>
-          Each one makes a one-time discount code only that customer can use. Codes never expire.
+          Each one makes a one-time discount code only that customer can use. Codes never expire. <strong>Cash out</strong> turns all of a member&apos;s{" "}
+          {f.pointsName} into one $ off code (e.g. 100 per {money(1, cur)}: 830 {f.pointsName} → {money(8, cur)} off for 800), so they don&apos;t have to redeem a small
+          reward again and again. <strong>% off</strong> takes that percent off the order.
         </div>
         <ListEditor
           rows={f.rewards}
           setRows={(rewards) => set({ rewards })}
           disabled={dis}
           addLabel="Add a reward"
-          blank={{ name: "", points: "", amount: "", minSubtotal: "" }}
+          blank={{ type: "amount", name: "", points: "", amount: "", minSubtotal: "" }}
           cols={[
-            { key: "name", placeholder: "$5 off", width: "140px", aria: "Reward name" },
-            { key: "points", type: "number", width: "90px", suffix: f.pointsName, aria: "Cost" },
-            { key: "amount", type: "number", step: "0.01", width: "80px", label: "for", suffix: `${cur} off`, aria: "Amount off" },
+            {
+              key: "type",
+              width: "120px",
+              aria: "Kind of reward",
+              options: [
+                ["amount", "$ off"],
+                ["percent", "% off"],
+                ["cashout", "Cash out"],
+              ],
+            },
+            { key: "name", placeholder: "$5 off", width: "130px", aria: "Reward name" },
+            { key: "points", type: "number", width: "90px", label: (r) => (r.type === "cashout" ? "every" : null), suffix: f.pointsName, aria: "Cost" },
+            {
+              key: "amount",
+              type: "number",
+              step: "0.01",
+              width: "80px",
+              label: (r) => (r.type === "cashout" ? "=" : "for"),
+              suffix: (r) => (r.type === "percent" ? "% off" : `${cur} off`),
+              aria: "Amount off",
+            },
             { key: "minSubtotal", type: "number", step: "0.01", width: "80px", label: "min. order", aria: "Minimum order" },
           ]}
         />

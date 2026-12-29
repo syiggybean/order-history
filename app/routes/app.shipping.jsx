@@ -105,6 +105,7 @@ import {
 } from "../shipping.server";
 import { OrderLookupBox } from "../components/shipping/OrderLookup";
 import { ProductPicker } from "../components/shipping/ProductPicker";
+import { getPartReadySettings, partReadyView, savePartReadySettings, sendPartReady, splitReadyPart } from "../part-ready.server";
 
 // Locks for the batches on screen (the batch itself is loaded for its priority)
 async function batchLocksFor(shop, list, user, early) {
@@ -131,6 +132,8 @@ const filterFrom = (params) => ({
   doubles: params.get("singles") !== "1" && params.get("doubles") === "1",
   pair: params.get("singles") !== "1" && params.get("doubles") === "1" ? params.get("pair") || "" : "",
   sort: params.get("sort") === "newest" ? "newest" : "oldest",
+  // Waiting: only pre-order shipments with items that could ship now
+  partReady: params.get("ready") === "1",
 });
 
 export const loader = async ({ request }) => {
@@ -206,6 +209,7 @@ export const loader = async ({ request }) => {
         }
       : null;
   return {
+    partReadySettings: tab === "waiting" && filter.partReady ? partReadyView(await getPartReadySettings(shop)) : null,
     merge,
     returns,
     returnCounts: rCounts,
@@ -284,6 +288,9 @@ export const loader = async ({ request }) => {
 };
 
 const NEEDS = {
+  splitReady: "merge",
+  partReadySettings: "settings",
+  partReadySend: "settings",
   more: "view",
   enterSandbox: "view",
   leaveSandbox: "view",
@@ -497,6 +504,19 @@ const shippingAction = async ({ request }) => {
     if (intent === "cameraLink")
       return { intent, ok: true, ...(await benchLink(session.shop, shop, user, appUrl(request), { batchId: form.get("batchId") || null, shipmentId: form.get("shipmentId") || null })) };
     if (intent === "findCustomers") return { intent, q: String(form.get("q") ?? ""), customers: await searchCustomers(shop, form.get("q")) };
+    if (intent === "splitReady") return { intent, ok: true, ...(await splitReadyPart(shop, admin, Number(form.get("shipmentId")), user)) };
+    if (intent === "partReadySettings")
+      return {
+        intent,
+        ok: true,
+        settings: await savePartReadySettings(shop, {
+          enabled: form.get("enabled") === "1",
+          recipients: form.get("recipients"),
+          internationalOnly: form.get("internationalOnly") === "1",
+          sendHour: form.get("sendHour"),
+        }),
+      };
+    if (intent === "partReadySend") return { intent, ok: true, ...(await sendPartReady(shop, { force: true })) };
     if (intent === "saveBoxes") {
       const plan = JSON.parse(String(form.get("plan") ?? "{}"));
       return { intent, ok: true, ...(await saveBoxes(shop, admin, { customerId: String(form.get("customer") ?? ""), boxes: plan.boxes ?? [] }, user)) };
@@ -914,6 +934,110 @@ function FlagRowButton({ s }) {
   );
 }
 
+// Waiting on a pre-order, with items that could go now: what, and Split
+function PartReadyCell({ s }) {
+  const { can: allowed } = useLoaderData();
+  const f = useFetcher();
+  const done = f.data?.intent === "splitReady" && f.data.ok;
+  return (
+    <div style={{ marginTop: "6px", padding: "6px 8px", borderRadius: "8px", background: "#eef7ec" }} onClick={(e) => e.stopPropagation()}>
+      <div style={{ ...small, color: "#1a5e20", fontWeight: 600 }}>Can ship now: {s.partReady.map((x) => `${x.quantity} × ${x.title}`).join(", ")}</div>
+      {done ? (
+        <div style={{ ...small, color: "#1a5e20" }}>Split. The in-stock items are on Ready to ship; the rest keeps waiting.</div>
+      ) : allowed.merge ? (
+        <div style={{ display: "flex", gap: "6px", alignItems: "center", marginTop: "4px", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            disabled={f.state !== "idle"}
+            onClick={() => {
+              if (window.confirm(`Split ${s.orderName}? The in-stock items become their own shipment and can go now (a second package on one shipping payment); the rest waits for its release.`))
+                f.submit({ intent: "splitReady", shipmentId: String(s.id) }, { method: "post" });
+            }}
+            style={{ ...input, padding: "3px 10px", cursor: "pointer", fontSize: "12px", fontWeight: 600 }}
+          >
+            {f.state !== "idle" ? "Splitting…" : "Split off and ship now"}
+          </button>
+          {f.data?.error && <span style={{ ...small, color: "#b42318" }}>{f.data.error}</span>}
+        </div>
+      ) : (
+        <div style={small}>Splitting needs the "Merge orders" permission.</div>
+      )}
+    </div>
+  );
+}
+
+// The daily email about them (on the "Part can ship now" view)
+function PartReadyPanel() {
+  const { partReadySettings: st, can: allowed } = useLoaderData();
+  const save = useFetcher();
+  const now = useFetcher();
+  const [f, setF] = useState(() => ({ enabled: st?.enabled ?? true, recipients: st?.recipients ?? "", internationalOnly: st?.internationalOnly ?? true, sendHour: String(st?.sendHour ?? 8) }));
+  if (!st) return null;
+  const hours = Array.from({ length: 24 }, (_, h) => [String(h), new Date(2026, 0, 1, h).toLocaleTimeString("en-US", { hour: "numeric" })]);
+  return (
+    <div style={{ margin: "0 0 12px", padding: "10px 12px", border: "1px solid #e3e3e3", borderRadius: "10px", background: "#fafafa", display: "grid", gap: "8px", fontSize: "13px" }}>
+      <div>
+        <strong>Waiting on a pre-order, but part can ship now.</strong>{" "}
+        <span style={muted}>
+          Mostly international orders: their shipping rates have the same name in every shipping profile, so Shopify doesn&apos;t split them like US orders. Split sends the
+          in-stock items on their own.
+        </span>
+      </div>
+      <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap" }}>
+        <label style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
+          <input type="checkbox" checked={f.enabled} disabled={!allowed.settings} onChange={(e) => setF({ ...f, enabled: e.target.checked })} />
+          Daily email to
+        </label>
+        <input
+          value={f.recipients}
+          disabled={!allowed.settings}
+          onChange={(e) => setF({ ...f, recipients: e.target.value })}
+          placeholder="name@yiggybean.com, …"
+          aria-label="Who gets the daily email"
+          style={{ ...input, minWidth: "280px", flexGrow: 1, maxWidth: "460px" }}
+        />
+        <span>at</span>
+        <select value={f.sendHour} disabled={!allowed.settings} onChange={(e) => setF({ ...f, sendHour: e.target.value })} style={input} aria-label="Hour (Pacific)">
+          {hours.map(([v, l]) => (
+            <option key={v} value={v}>
+              {l}
+            </option>
+          ))}
+        </select>
+        <label style={{ display: "inline-flex", gap: "6px", alignItems: "center" }}>
+          <input type="checkbox" checked={f.internationalOnly} disabled={!allowed.settings} onChange={(e) => setF({ ...f, internationalOnly: e.target.checked })} />
+          International only
+        </label>
+        {allowed.settings && (
+          <>
+            <button
+              type="button"
+              style={{ ...input, cursor: "pointer", fontWeight: 600 }}
+              disabled={save.state !== "idle"}
+              onClick={() => save.submit({ intent: "partReadySettings", enabled: f.enabled ? "1" : "", recipients: f.recipients, internationalOnly: f.internationalOnly ? "1" : "", sendHour: f.sendHour }, { method: "post" })}
+            >
+              {save.state !== "idle" ? "Saving…" : "Save"}
+            </button>
+            <button type="button" style={{ ...input, cursor: "pointer" }} disabled={now.state !== "idle"} onClick={() => now.submit({ intent: "partReadySend" }, { method: "post" })}>
+              {now.state !== "idle" ? "Sending…" : "Send it now"}
+            </button>
+          </>
+        )}
+      </div>
+      <div style={small}>
+        Sent once a day (Pacific time) only when there&apos;s something on the list.
+        {st.lastSentAt ? ` Last sent ${fmtDate(st.lastSentAt, true)}.` : ""}
+        {!st.mailReady ? " Email isn't set up for MonkeyBean yet (Railway mail settings)." : ""}
+        {st.lastError ? ` Last attempt failed: ${st.lastError}` : ""}
+        {save.data?.ok && <span style={{ color: "#1a5e20" }}> Saved.</span>}
+        {save.data?.error && <span style={{ color: "#b42318" }}> {save.data.error}</span>}
+        {now.data?.ok && <span style={{ color: "#1a5e20" }}> {now.data.sent ? `Sent (${now.data.sent} orders).` : now.data.skipped ? `Not sent: ${now.data.skipped}.` : "Nothing on the list, so nothing was sent."}</span>}
+        {now.data?.error && <span style={{ color: "#b42318" }}> {now.data.error}</span>}
+      </div>
+    </div>
+  );
+}
+
 function ShipmentRow({ s, i, mode, canOutside, canReview, selection }) {
   const waiting = mode === "waiting";
   const checked = selection?.has(s.id) ?? false;
@@ -1019,7 +1143,10 @@ function ShipmentRow({ s, i, mode, canOutside, canReview, selection }) {
       </td>
       <td style={cell}>
         {waiting ? (
-          <span style={{ color: "#7a4f01" }}>{s.waitingReason ?? "Waiting"}</span>
+          <>
+            <span style={{ color: "#7a4f01" }}>{s.waitingReason ?? "Waiting"}</span>
+            {s.partReady?.length > 0 && <PartReadyCell s={s} />}
+          </>
         ) : mode === "batch" ? (
           <span style={pill(...(STATE_PILL[s.state] ?? [s.state, "#f1f1f1", "#4a4a4a"]).slice(1))}>{(STATE_PILL[s.state] ?? [s.state])[0]}</span>
         ) : (
@@ -1346,6 +1473,12 @@ function Filters({ filter, overview, state = "ready", pairs = null, variants = n
           ))}
           {filter.variant && !variants.some((v) => v.variantId === filter.variant) && <option value={filter.variant}>Chosen variant (0)</option>}
         </select>
+      )}
+      {state === "waiting" && (
+        <label style={toggle(filter.partReady)} title="Waiting on a pre-order, but some items are in stock and could ship now">
+          <input type="checkbox" checked={filter.partReady} onChange={(e) => set("ready", e.target.checked ? "1" : "")} style={{ margin: 0 }} />
+          Part can ship now
+        </label>
       )}
       <label style={toggle(filter.singles)} title="Shipments with just one item in them">
         <input type="checkbox" checked={filter.singles} onChange={(e) => setMany({ singles: e.target.checked ? "1" : null, doubles: null, pair: null })} style={{ margin: 0 }} />
@@ -2134,6 +2267,7 @@ function Page() {
             Orange rows have an order note or an address Shopify flagged as possibly invalid. Clicking one shows it first, every time.
           </div>
           <Filters filter={filter} overview={overview} state={tab} pairs={pairs} variants={variants} tiles={tiles} />
+          {tab === "waiting" && filter.partReady && <PartReadyPanel />}
           {tab === "ready" ? (
             <ReadyTab list={list} filter={filter} overview={overview} allowed={allowed} openBatches={openBatches} />
           ) : (
