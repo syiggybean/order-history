@@ -164,6 +164,16 @@ export const loader = async ({ request }) => {
   const view = ["pick", "pack", "slips"].includes(params.get("view")) ? params.get("view") : null;
   const viewer = staffKeyOf(user);
   const canBatches = can(user, "shipping", "batches");
+  // Order Merge's list starts now, alongside the rest of the page
+  const canMerge = can(user, "shipping", "merge");
+  const mergeAdmin = sandboxOn ? sandboxAdmin(admin, shop) : admin;
+  const mergeP =
+    tab === "merge" && canMerge
+      ? params.get("customer")
+        ? customerPlan(shop, mergeAdmin, params.get("customer")).then((plan) => ({ plan, merges: [] }))
+        : Promise.all([mergeCandidates(shop, mergeAdmin), listMerges(shop)]).then(([c, merges]) => ({ ...c, merges }))
+      : null;
+  mergeP?.catch(() => {}); // awaited below; this only keeps an early failure from going unhandled
   const [overview, list, events, batches, batch, pick, bins, liveBatches, open, flags, flagCount] = await Promise.all([
     shippingOverview(shop),
     tab === "ready" || tab === "waiting"
@@ -187,14 +197,7 @@ export const loader = async ({ request }) => {
   const early = can(user, "shipping", "pickEarly");
   const lockBatches = batchId ? [{ id: batchId }] : (batches ?? []);
   const lockMap = lockBatches.length ? await batchLocksFor(shop, lockBatches, user, early) : new Map();
-  const canMerge = can(user, "shipping", "merge");
-  const mergeAdmin = sandboxOn ? sandboxAdmin(admin, shop) : admin;
-  const merge =
-    tab === "merge" && canMerge
-      ? params.get("customer")
-        ? { plan: await customerPlan(shop, mergeAdmin, params.get("customer")), merges: [] }
-        : { ...(await mergeCandidates(shop, mergeAdmin)), merges: await listMerges(shop) }
-      : null;
+  const merge = mergeP ? await mergeP : null;
   // Returns: always the real store (Shopify's returns), with counts for the tab
   const rCounts = await returnCounts(session.shop).catch(() => ({ requested: 0, awaiting: 0 }));
   const rStage = ["awaiting", "done", "all"].includes(params.get("rstage")) ? params.get("rstage") : "requested";

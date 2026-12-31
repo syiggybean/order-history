@@ -75,38 +75,70 @@ const viewForMerge = (s) => ({
 
 // Groups of open orders (ready, waiting, or in a batch but not packed yet) for
 // the same customer and address, with at least one ready to ship. Oldest first.
+// Order addresses for a few minutes, so opening the tab again doesn't ask
+// Shopify again (an address changed in MonkeyBean clears its entry)
+const ADDRESS_TTL = 10 * 60 * 1000;
+const addressCache = new Map(); // order id -> { at, address }
+export const forgetOrderAddress = (orderId) => addressCache.delete(orderId);
+
+async function orderAddresses(admin, orderIds) {
+  const out = new Map();
+  const now = Date.now();
+  const need = [];
+  for (const id of orderIds) {
+    const c = addressCache.get(id);
+    if (c && now - c.at < ADDRESS_TTL) out.set(id, c.address);
+    else need.push(id);
+  }
+  const chunks = [];
+  for (let i = 0; i < need.length; i += 100) chunks.push(need.slice(i, i + 100));
+  // The chunks at the same time, not one after another
+  const results = await Promise.all(chunks.map((ids) => gql(admin, ADDRESSES, { ids })));
+  for (const data of results)
+    for (const n of data?.nodes ?? [])
+      if (n?.id) {
+        out.set(n.id, n.shippingAddress ?? null);
+        if (n.shippingAddress) addressCache.set(n.id, { at: now, address: n.shippingAddress });
+      }
+  if (addressCache.size > 20000) for (const [k, v] of addressCache) if (now - v.at >= ADDRESS_TTL) addressCache.delete(k);
+  return out;
+}
+
 export async function mergeCandidates(shop, admin, { limit = 60 } = {}) {
+  const t0 = Date.now();
   const replannable = (await db.batch.findMany({ where: { shop, status: { in: REPLAN_BATCH } }, select: { id: true } })).map((b) => b.id);
-  const rows = await db.shipment.findMany({
-    where: {
-      shop,
-      mergeGroupId: null,
-      customerId: { not: null },
-      OR: [{ state: { in: ["waiting", "ready"] }, batchId: null }, ...(replannable.length ? [{ state: "batched", batchId: { in: replannable } }] : [])],
-    },
-    orderBy: [{ orderCreatedAt: "asc" }, { id: "asc" }],
-    take: 20000,
-  });
+  const where = {
+    shop,
+    mergeGroupId: null,
+    customerId: { not: null },
+    OR: [{ state: { in: ["waiting", "ready"] }, batchId: null }, ...(replannable.length ? [{ state: "batched", batchId: { in: replannable } }] : [])],
+  };
+  // First just who and which orders (light), then the full rows of the customers shown
+  const light = await db.shipment.findMany({ where, select: { id: true, customerId: true, orderId: true, state: true }, orderBy: [{ orderCreatedAt: "asc" }, { id: "asc" }], take: 20000 });
   const byCustomer = new Map();
-  for (const s of rows) byCustomer.set(s.customerId, [...(byCustomer.get(s.customerId) ?? []), s]);
-  let groups = [...byCustomer.values()].filter((g) => new Set(g.map((s) => s.orderId)).size > 1 && g.some((s) => s.state === "ready" || s.state === "batched"));
-  groups = groups.slice(0, limit);
+  for (const s of light) byCustomer.set(s.customerId, [...(byCustomer.get(s.customerId) ?? []), s]);
+  const chosen = [...byCustomer.values()]
+    .filter((g) => new Set(g.map((s) => s.orderId)).size > 1 && g.some((s) => s.state === "ready" || s.state === "batched"))
+    .slice(0, limit);
+  const full = chosen.length ? await db.shipment.findMany({ where: { id: { in: chosen.flat().map((s) => s.id) } }, orderBy: [{ orderCreatedAt: "asc" }, { id: "asc" }] }) : [];
+  const byId = new Map(full.map((s) => [s.id, s]));
+  const groups = chosen.map((g) => g.map((s) => byId.get(s.id)).filter(Boolean));
+  const t1 = Date.now();
 
   // Their addresses (needs Shopify's customer data access; without it, by customer only)
   const orderIds = [...new Set(groups.flat().map((s) => s.orderId))];
-  const addr = new Map();
+  let addr = new Map();
   let addressesChecked = true;
   try {
     if (isSandboxShop(shop)) throw new Error("sandbox");
-    for (let i = 0; i < orderIds.length; i += 100) {
-      const data = await gql(admin, ADDRESSES, { ids: orderIds.slice(i, i + 100) });
-      for (const n of data?.nodes ?? []) if (n?.id) addr.set(n.id, n.shippingAddress ?? null);
-    }
+    addr = await orderAddresses(admin, orderIds);
     // No addresses at all back: Shopify isn't sharing them (customer data access)
     if (orderIds.length && !addr.size) addressesChecked = false;
   } catch {
     addressesChecked = false;
   }
+  const t2 = Date.now();
+  if (t2 - t0 > 1500) console.log(`[merge] ${shop}: combine list took ${t2 - t0}ms (database ${t1 - t0}ms for ${light.length} shipments, Shopify addresses ${t2 - t1}ms for ${orderIds.length} orders)`);
   const out = [];
   for (const g of groups) {
     const byAddress = new Map();

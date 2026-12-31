@@ -8,10 +8,10 @@ import { TIME_ZONE, errorMessage } from "./preorders.server";
 //
 //   listings   ← products whose vendor is "Rosmei" (or the vendor typed on
 //                the page) and whose status is Active, read in one bulk scan
-//   units sold ← every order placed in the range (store time), minus test
-//                orders: "Ordered" counts what was ordered (cancelled orders
-//                left out); "Sold" is what's still on the order after refunds,
-//                removals and cancellations
+//   units      ← every order placed in the range (store time), minus test
+//                orders: Orders = units as ordered; Refunds = units refunded,
+//                removed or cancelled since; Units sold = Orders − Refunds
+//                (what's still on the orders)
 //   on hand / available ← Shopify's inventory now
 //
 // It runs in the background (two Shopify scans); the page asks how it's doing.
@@ -132,6 +132,7 @@ export async function buildRosmei(admin, { start, end, vendor }, step = () => {}
       sku: v.sku || null,
       tracked: v.inventoryItem?.tracked !== false,
       ordered: 0,
+      refunded: 0,
       sold: 0,
       onHand: 0,
       available: 0,
@@ -161,8 +162,11 @@ export async function buildRosmei(admin, { start, end, vendor }, step = () => {}
     if (!o || o.test) continue;
     const row = li.variant?.id ? rows.get(li.variant.id) : null;
     if (!row) continue;
-    if (!o.cancelled) row.ordered += Number(li.quantity) || 0;
-    row.sold += o.cancelled ? 0 : Math.max(0, Number(li.currentQuantity ?? li.quantity) || 0);
+    const ordered = Number(li.quantity) || 0;
+    const kept = o.cancelled ? 0 : Math.min(ordered, Math.max(0, Number(li.currentQuantity ?? li.quantity) || 0));
+    row.ordered += ordered;
+    row.sold += kept;
+    row.refunded += ordered - kept;
     withRosmei.add(li.__parentId);
   }
   const list = [...rows.values()].sort((a, b) => a.product.localeCompare(b.product) || String(a.variant ?? "").localeCompare(String(b.variant ?? ""), undefined, { numeric: true }));

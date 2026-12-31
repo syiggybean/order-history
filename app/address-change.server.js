@@ -154,6 +154,8 @@ export async function changeAddresses(shop, admin, { ticketId, customerId, order
     }
   }
   const changed = results.filter((r) => r.ok);
+  // Order Merge reads these addresses fresh next time
+  if (changed.length) await import("./merge.server").then((m) => changed.forEach((r) => m.forgetOrderAddress(r.id))).catch(() => {});
   // In each order's history too
   const newLine = oneLine({ ...input, countryCodeV2: input.countryCode });
   for (const r of changed) {
