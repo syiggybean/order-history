@@ -8,6 +8,8 @@ import { errorMessage } from "../preorders.server";
 import { PERIODS, getReport, periodRange, startReport } from "../analytics.server";
 import { REPORTS, getSavedReport, startSavedReport } from "../reports.server";
 import { GROUPS, ROWS_VERSION, RULES, SORTS, buildGroups, relevant, sortGroups, toCsv } from "../analytics-logic";
+import { DEFAULT_VENDOR, RosmeiError, rosmeiStatus, startRosmei } from "../rosmei.server";
+import { RosmeiReport } from "../components/RosmeiReport";
 
 // Reporting
 //   Dashboard: sales, profit and stock (starting count, sold, ending count) by
@@ -16,7 +18,7 @@ import { GROUPS, ROWS_VERSION, RULES, SORTS, buildGroups, relevant, sortGroups, 
 //              release date, for now)
 // Permission: "Reporting" (stored as "analytics").
 
-const TABS = { dashboard: "Dashboard", reports: "Reports" };
+const TABS = { dashboard: "Dashboard", reports: "Reports", rosmei: "Rosmei" };
 
 export const loader = async ({ request }) => {
   const { session, user, noAccess } = await loadWithAccess(request, "analytics", "view");
@@ -31,6 +33,8 @@ export const loader = async ({ request }) => {
     canRefresh: can(user, "analytics", "view"),
     canEditDates: can(user, "preorders", "manage") || can(user, "releaseReview", "manage"),
   };
+
+  if (tab === "rosmei") return { ...base, rosmei: rosmeiStatus(shop), defaultVendor: DEFAULT_VENDOR };
 
   if (tab === "reports") {
     const id = REPORTS[params.get("report")] ? params.get("report") : Object.keys(REPORTS)[0];
@@ -58,11 +62,16 @@ export const loader = async ({ request }) => {
 };
 
 export const action = async ({ request }) => {
-  const { session, user } = await getStaff(request);
+  const { admin, session, user } = await getStaff(request);
   if (!can(user, "analytics", "view")) return denied("analytics", "view");
   const form = await request.formData();
   const intent = form.get("intent");
   try {
+    if (intent === "rosmeiRun") {
+      startRosmei(session.shop, admin, { from: String(form.get("from") ?? ""), to: String(form.get("to") ?? ""), vendor: String(form.get("vendor") ?? "") });
+      return { intent, ok: true, job: rosmeiStatus(session.shop) };
+    }
+    if (intent === "rosmeiStatus") return { intent, ok: true, job: rosmeiStatus(session.shop) };
     if (intent === "refresh") {
       const period = await startReport(session.shop, String(form.get("period") ?? "90d"));
       return { intent, ok: true, period: period.key };
@@ -72,6 +81,7 @@ export const action = async ({ request }) => {
       return { intent, ok: true };
     }
   } catch (e) {
+    if (e instanceof RosmeiError) return { intent, error: e.message };
     return { intent, error: errorMessage(e) };
   }
   return { error: "Unknown action" };
@@ -185,7 +195,7 @@ function Page() {
           </button>
         ))}
       </div>
-      {data.tab === "reports" ? <Reports onOpen={setQuickView} /> : <Dashboard onOpen={setQuickView} />}
+      {data.tab === "rosmei" ? <RosmeiReport /> : data.tab === "reports" ? <Reports onOpen={setQuickView} /> : <Dashboard onOpen={setQuickView} />}
       {quickView && <QuickView productId={quickView} canEdit={data.canEditDates} onClose={() => setQuickView(null)} onSaved={() => revalidator.revalidate()} />}
     </s-page>
   );
